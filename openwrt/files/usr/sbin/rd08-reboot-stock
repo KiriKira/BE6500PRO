@@ -1,0 +1,21 @@
+#!/bin/sh
+# Intentionally reboot from OpenWrt 6.18 back into stock MiWiFi 5.4.213.
+# Writes both kexec_trial and auto_boot_disabled latches so Stage-1 stays in stock MiWiFi.
+set -eu
+
+STATE_DIR="/mnt/other_vol/openwrt/state"
+TRIAL_FLAG="$STATE_DIR/kexec_trial"
+AUTO_DISABLED_FLAG="$STATE_DIR/auto_boot_disabled"
+
+if mountpoint -q /mnt/other_vol 2>/dev/null; then
+	mkdir -p "$STATE_DIR"
+	TS="$(date +%s)"
+	echo "manual-return-to-stock $TS" > "$TRIAL_FLAG"
+	echo "manual-return-to-stock $TS" > "$AUTO_DISABLED_FLAG"
+	sync
+	echo "Set rollback latches in $STATE_DIR; rebooting to stock MiWiFi..."
+else
+	echo "WARN: /mnt/other_vol not mounted; rebooting normally..."
+fi
+
+exec reboot

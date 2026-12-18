@@ -1,0 +1,79 @@
+#!/bin/sh
+# Isolated persistent /etc overlay for Linux 6.18 OpenWrt on Xiaomi BE6500 Pro (RD08).
+# Attaches stock mtd "other" (mtd28) -> UBIFS volume "data" at /mnt/other_vol,
+# keeping ALL 6.18 state strictly inside /mnt/other_vol/openwrt/ and NEVER touching
+# /mnt/other_vol/other.vol (stock encrypted container) or stock ubi24/rootfs partitions.
+
+rd08_find_mtd_index() {
+	local name="$1"
+	awk -F: -v target="\"$name\"" '$0 ~ target { sub(/^mtd/, "", $1); print $1; exit }' /proc/mtd
+}
+
+rd08_setup_isolated_overlay() {
+	local mtd_idx ubi_dev avail_kb
+	local mnt_point="/mnt/other_vol"
+	local owrt_root="$mnt_point/openwrt"
+
+	# Only run when explicitly booted in isolated kexec mode (or always on RD08 6.18)
+	grep -q 'rd08_isolated=1' /proc/cmdline || return 0
+
+	mtd_idx="$(rd08_find_mtd_index "other")"
+	if [ -z "$mtd_idx" ]; then
+		echo "[rd08-preinit] WARN: mtd 'other' not found; using ephemeral tmpfs /etc" > /dev/kmsg
+		return 0
+	fi
+
+	mkdir -p "$mnt_point"
+	ubi_dev=""
+	for d in /sys/class/ubi/ubi[0-9]*; do
+		[ -f "$d/mtd_num" ] || continue
+		if [ "$(cat "$d/mtd_num" 2>/dev/null)" = "$mtd_idx" ]; then
+			ubi_dev="${d##*/}"
+			break
+		fi
+	done
+
+	if [ -z "$ubi_dev" ]; then
+		ubiattach -m "$mtd_idx" -d 9 >/dev/kmsg 2>&1 || ubiattach -m "$mtd_idx" >/dev/kmsg 2>&1 || {
+			echo "[rd08-preinit] WARN: ubiattach failed on mtd$mtd_idx; using ephemeral tmpfs" > /dev/kmsg
+			return 0
+		}
+		for d in /sys/class/ubi/ubi[0-9]*; do
+			[ -f "$d/mtd_num" ] || continue
+			if [ "$(cat "$d/mtd_num" 2>/dev/null)" = "$mtd_idx" ]; then
+				ubi_dev="${d##*/}"
+				break
+			fi
+		done
+	fi
+
+	if [ -z "$ubi_dev" ] || [ ! -e "/dev/${ubi_dev}_0" ]; then
+		echo "[rd08-preinit] WARN: UBI volume for mtd$mtd_idx missing; using ephemeral tmpfs" > /dev/kmsg
+		return 0
+	fi
+
+	if ! mount -t ubifs "/dev/${ubi_dev}_0" "$mnt_point" >/dev/kmsg 2>&1; then
+		echo "[rd08-preinit] WARN: mount ubifs /dev/${ubi_dev}_0 failed; using ephemeral tmpfs" > /dev/kmsg
+		return 0
+	fi
+
+	# Enforce >= 4096 KiB free safety floor so stock /data/other_vol never fills up
+	avail_kb="$(df -k "$mnt_point" | awk 'NR==2 {print $4}')"
+	if [ -n "$avail_kb" ] && [ "$avail_kb" -lt 4096 ]; then
+		echo "[rd08-preinit] WARN: only ${avail_kb} KiB free on $mnt_point (<4 MiB); keeping /etc in RAM" > /dev/kmsg
+		return 0
+	fi
+
+	mkdir -p "$owrt_root/upper/etc" "$owrt_root/work/etc" "$owrt_root/state" "$owrt_root/data"
+
+	# Mount isolated overlayfs solely over /etc so stock partitions remain untouched
+	if mount -t overlay overlay \
+		-o "lowerdir=/etc,upperdir=$owrt_root/upper/etc,workdir=$owrt_root/work/etc" \
+		/etc >/dev/kmsg 2>&1; then
+		echo "[rd08-preinit] Mounted isolated /etc overlay from $owrt_root" > /dev/kmsg
+	else
+		echo "[rd08-preinit] WARN: overlayfs mount on /etc failed; using RAM /etc" > /dev/kmsg
+	fi
+}
+
+boot_hook_add initramfs rd08_setup_isolated_overlay

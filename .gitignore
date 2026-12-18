@@ -1,0 +1,7 @@
+.toolchain/
+build/
+dist/
+*.o
+*.tmp
+openwrt/src/
+tests/bin/

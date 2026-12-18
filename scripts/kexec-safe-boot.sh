@@ -1,0 +1,308 @@
+#!/bin/sh
+# Failsafe kexec helper for Xiaomi BE6500 Pro (RD08) stock 5.4.213 -> Linux 6.18 OpenWrt.
+# Runs on BusyBox ash on the stock firmware without touching bootloader or stock rootfs.
+set -eu
+
+BOOT_DIR="${BOOT_DIR:-/data/other/openwrt-boot}"
+STATE_DIR="${STATE_DIR:-/data/other_vol/openwrt/state}"
+TRIAL_FLAG="$STATE_DIR/kexec_trial"
+AUTO_ENABLED_FLAG="$STATE_DIR/auto_boot_enabled"
+AUTO_DISABLED_FLAG="$STATE_DIR/auto_boot_disabled"
+WDT_SEC="${WDT_SEC:-90}"
+GRACE_SEC="${GRACE_SEC:-20}"
+GPIO_DEBUG_FILE="${GPIO_DEBUG_FILE:-/sys/kernel/debug/gpio}"
+
+KERNEL_GZ="$BOOT_DIR/Image.gz"
+KERNEL_RAW="/tmp/rd08-Image"
+DTB_FILE="$BOOT_DIR/rd08.dtb"
+INITRD_FILE="$BOOT_DIR/initrd.cpio.zst"
+CMDLINE_DEFAULT="console=ttyMSM0,115200n8 earlycon loglevel=7 cma=0 rd08_isolated=1"
+
+QUIESCED=0
+
+log() {
+	echo "[rd08-kexec] $*"
+}
+
+led_orange_slow_blink() {
+	if [ -d /sys/class/leds/orange ]; then
+		echo timer > /sys/class/leds/orange/trigger 2>/dev/null || true
+		echo 600 > /sys/class/leds/orange/delay_on 2>/dev/null || true
+		echo 600 > /sys/class/leds/orange/delay_off 2>/dev/null || true
+	fi
+	if [ -d /sys/class/leds/white ]; then
+		echo 0 > /sys/class/leds/white/brightness 2>/dev/null || true
+	fi
+}
+
+led_orange_fast_blink() {
+	if [ -d /sys/class/leds/orange ]; then
+		echo timer > /sys/class/leds/orange/trigger 2>/dev/null || true
+		echo 150 > /sys/class/leds/orange/delay_on 2>/dev/null || true
+		echo 150 > /sys/class/leds/orange/delay_off 2>/dev/null || true
+	fi
+	if [ -d /sys/class/leds/white ]; then
+		echo 0 > /sys/class/leds/white/brightness 2>/dev/null || true
+	fi
+}
+
+led_stock_white() {
+	if [ -d /sys/class/leds/orange ]; then
+		echo none > /sys/class/leds/orange/trigger 2>/dev/null || true
+		echo 0 > /sys/class/leds/orange/brightness 2>/dev/null || true
+	fi
+	if [ -d /sys/class/leds/white ]; then
+		echo 1 > /sys/class/leds/white/brightness 2>/dev/null || true
+	fi
+}
+
+mesh_button_pressed() {
+	[ -r "$GPIO_DEBUG_FILE" ] || return 1
+	awk '$1 == "gpio16" && $4 == "low" {found=1} END {exit !found}' "$GPIO_DEBUG_FILE" 2>/dev/null
+}
+
+arm_procd_watchdog() {
+	if [ "$WDT_SEC" -le 0 ] 2>/dev/null; then
+		return 0
+	fi
+	if command -v ubus >/dev/null 2>&1; then
+		ubus call system watchdog "{\"timeout\": $WDT_SEC, \"frequency\": 5, \"magicclose\": false}" >/dev/null 2>&1 || true
+		ubus call system watchdog '{"stop": true}' >/dev/null 2>&1 || true
+	fi
+}
+
+on_exit_check() {
+	local rc="$?"
+	if [ "$QUIESCED" = "1" ]; then
+		log "ERROR after quiesce (rc=$rc) -> forcing immediate reboot to stock MiWiFi"
+		sync
+		reboot -f
+	fi
+}
+
+cmd_status() {
+	echo "=== Boot Bundle ($BOOT_DIR) ==="
+	ls -lh "$BOOT_DIR" 2>/dev/null || echo "(missing)"
+	echo "=== Auto-Boot & Trial State ($STATE_DIR) ==="
+	if [ -f "$AUTO_ENABLED_FLAG" ]; then
+		echo "AUTO_ENABLED=PRESENT ($(cat "$AUTO_ENABLED_FLAG" 2>/dev/null || true))"
+	else
+		echo "AUTO_ENABLED=ABSENT"
+	fi
+	if [ -f "$AUTO_DISABLED_FLAG" ]; then
+		echo "AUTO_DISABLED=PRESENT ($(cat "$AUTO_DISABLED_FLAG" 2>/dev/null || true))"
+	else
+		echo "AUTO_DISABLED=ABSENT"
+	fi
+	if [ -f "$TRIAL_FLAG" ]; then
+		echo "TRIAL_FLAG=PRESENT ($(cat "$TRIAL_FLAG" 2>/dev/null || true))"
+	else
+		echo "TRIAL_FLAG=ABSENT"
+	fi
+	echo "=== Storage Space ==="
+	df -h /data/other /data/other_vol 2>/dev/null || true
+	echo "=== Loaded kexec module ==="
+	lsmod 2>/dev/null | grep -E 'rd08_kexec|abi_test' || echo "(none)"
+}
+
+cmd_test_abi() {
+	local ko="$BOOT_DIR/abi_test.ko"
+	[ -f "$ko" ] || { echo "Missing $ko"; exit 1; }
+	log "Loading $ko..."
+	insmod "$ko"
+	dmesg | tail -n 15
+	rmmod abi_test
+	log "ABI smoke test succeeded."
+}
+
+prepare_kernel_image() {
+	if [ -f "$BOOT_DIR/Image" ]; then
+		KERNEL_RAW="$BOOT_DIR/Image"
+	elif [ -f "$KERNEL_GZ" ]; then
+		log "Decompressing $KERNEL_GZ -> $KERNEL_RAW..."
+		gzip -dc "$KERNEL_GZ" > "$KERNEL_RAW" || return 1
+	else
+		echo "ERROR: missing $BOOT_DIR/Image or $KERNEL_GZ" >&2
+		return 1
+	fi
+	[ -f "$DTB_FILE" ] || { echo "ERROR: missing $DTB_FILE" >&2; return 1; }
+}
+
+cmd_dry_run() {
+	prepare_kernel_image
+	if [ -f "$INITRD_FILE" ]; then
+		"$BOOT_DIR/rd08-kexec-load" --kernel "$KERNEL_RAW" --dtb "$DTB_FILE" \
+			--initrd "$INITRD_FILE" --cmdline "$CMDLINE_DEFAULT" --dry-run
+	else
+		"$BOOT_DIR/rd08-kexec-load" --kernel "$KERNEL_RAW" --dtb "$DTB_FILE" \
+			--cmdline "$CMDLINE_DEFAULT" --dry-run
+	fi
+	[ "$KERNEL_RAW" = "/tmp/rd08-Image" ] && rm -f "$KERNEL_RAW"
+}
+
+quiesce_stock_services() {
+	log "Quiescing stock proxy, wifi, and NSS/PPE modules..."
+	[ -x /etc/init.d/mi-singbox ] && /etc/init.d/mi-singbox stop 2>/dev/null || true
+	[ -x /etc/init.d/docker ] && /etc/init.d/docker stop 2>/dev/null || true
+	wifi down 2>/dev/null || true
+	killall cnssdaemon 2>/dev/null || true
+	sleep 1
+
+	# Bring down network interfaces cleanly before module teardown
+	for iface in br-lan br-miot eth0 eth1 wifi0 wifi1; do
+		ip link set "$iface" down 2>/dev/null || true
+	done
+
+	# Best-effort reverse-dependency module unload so DMA/Q6 engines stop cleanly
+	for mod in \
+		ecm_wifi_plugin ecm emesh_sp qca_nss_sfe \
+		wifi_3_0 qca_ol qca_spectral umac qdf ath_pktlog ipq_cnss2 \
+		qca_nss_ppe_bridge_mgr qca_nss_ppe_pppoe_mgr qca_nss_ppe_tun \
+		qca_nss_ppe_tunipip6 qca_nss_ppe_vlan qca_nss_ppe_vp \
+		qca_nss_ppe_gretap qca_nss_ppe_lag qca_nss_ppe_mapt \
+		qca_nss_ppe_vxlanmgr qca_nss_ppe_rule qca_nss_ppe_ds \
+		qca_nss_ppe qca_nss_dp qca_ssdk
+	do
+		rmmod "$mod" 2>/dev/null || true
+	done
+}
+
+cmd_boot_once() {
+	local loader="$BOOT_DIR/rd08-kexec-load"
+	local ko="$BOOT_DIR/rd08_kexec.ko"
+
+	# Phase 1: Non-destructive preflight checks BEFORE touching stock network/services
+	[ -x "$loader" ] || { echo "ERROR: missing executable $loader" >&2; return 1; }
+	[ -f "$ko" ] || { echo "ERROR: missing $ko" >&2; return 1; }
+	prepare_kernel_image || return 1
+
+	if [ -f "$INITRD_FILE" ]; then
+		"$loader" --kernel "$KERNEL_RAW" --dtb "$DTB_FILE" \
+			--initrd "$INITRD_FILE" --cmdline "$CMDLINE_DEFAULT" --dry-run || return 1
+	else
+		"$loader" --kernel "$KERNEL_RAW" --dtb "$DTB_FILE" \
+			--cmdline "$CMDLINE_DEFAULT" --dry-run || return 1
+	fi
+
+	if ! lsmod | grep -q '^rd08_kexec '; then
+		insmod "$ko" || return 1
+	fi
+	[ -c /dev/rd08_kexec ] || { echo "ERROR: /dev/rd08_kexec missing after insmod" >&2; return 1; }
+
+	# Phase 2: Preflight passed; arm hardware watchdog + EXIT reboot trap before quiesce
+	QUIESCED=1
+	trap on_exit_check EXIT
+	arm_procd_watchdog
+	led_orange_fast_blink
+	quiesce_stock_services
+
+	log "Executing kexec (watchdog rollback=${WDT_SEC}s)..."
+	sync
+	if [ -f "$INITRD_FILE" ]; then
+		"$loader" --kernel "$KERNEL_RAW" --dtb "$DTB_FILE" \
+			--initrd "$INITRD_FILE" --cmdline "$CMDLINE_DEFAULT" \
+			--wdt-sec "$WDT_SEC" --exec || return 1
+	else
+		"$loader" --kernel "$KERNEL_RAW" --dtb "$DTB_FILE" \
+			--cmdline "$CMDLINE_DEFAULT" --wdt-sec "$WDT_SEC" --exec || return 1
+	fi
+
+	# Should never return after RD08_KEXEC_IOC_EXEC
+	sync
+	reboot -f
+}
+
+cmd_auto_boot() {
+	local elapsed=0
+
+	mkdir -p "$STATE_DIR"
+
+	if [ -f "$AUTO_DISABLED_FLAG" ] || [ ! -f "$AUTO_ENABLED_FLAG" ]; then
+		log "Auto-boot skipped (disabled latch or opt-in flag absent); staying in stock MiWiFi."
+		exit 0
+	fi
+
+	if [ -f "$TRIAL_FLAG" ]; then
+		log "ROLLBACK DETECTED: previous kexec trial did not confirm health; disabling auto-boot and staying in stock MiWiFi."
+		echo "rollback $(date +%s)" > "$AUTO_DISABLED_FLAG"
+		rm -f "$TRIAL_FLAG"
+		sync
+		led_stock_white
+		exit 0
+	fi
+
+	# Latch BEFORE the grace window so pulling power once during grace window (or 2nd power cycle overall) guarantees rollback
+	echo "trial $(date +%s)" > "$TRIAL_FLAG"
+	sync
+
+	log "Auto-boot grace window (${GRACE_SEC}s): hold Mesh button or power-cycle now to stay in stock MiWiFi..."
+	led_orange_slow_blink
+	while [ "$elapsed" -lt "$GRACE_SEC" ]; do
+		if mesh_button_pressed || [ -f "$AUTO_DISABLED_FLAG" ] || [ ! -f "$AUTO_ENABLED_FLAG" ]; then
+			log "ABORTED during grace window (Mesh button or disable latch); disabling auto-boot and staying in stock MiWiFi."
+			echo "abort $(date +%s)" > "$AUTO_DISABLED_FLAG"
+			rm -f "$TRIAL_FLAG"
+			sync
+			led_stock_white
+			exit 0
+		fi
+		sleep 1
+		elapsed=$((elapsed + 1))
+	done
+
+	if ! cmd_boot_once; then
+		if [ "$QUIESCED" = "0" ]; then
+			log "Preflight failed before quiesce; disabling auto-boot and staying in stock MiWiFi."
+			echo "preflight-fail $(date +%s)" > "$AUTO_DISABLED_FLAG"
+			rm -f "$TRIAL_FLAG"
+			sync
+			led_stock_white
+		fi
+		return 1
+	fi
+}
+
+cmd_enable_auto() {
+	mkdir -p "$STATE_DIR"
+	rm -f "$AUTO_DISABLED_FLAG" "$TRIAL_FLAG"
+	echo "enabled $(date +%s)" > "$AUTO_ENABLED_FLAG"
+	sync
+	log "Enabled auto-boot on stock startup (opt-in active)."
+}
+
+cmd_disable_auto() {
+	mkdir -p "$STATE_DIR"
+	echo "manual-disable $(date +%s)" > "$AUTO_DISABLED_FLAG"
+	rm -f "$AUTO_ENABLED_FLAG" "$TRIAL_FLAG"
+	sync
+	led_stock_white
+	log "Disabled auto-boot and cleared trial latch."
+}
+
+cmd_dump_log() {
+	local dumper="$BOOT_DIR/ramoops-dump"
+	[ -x "$dumper" ] || { echo "ERROR: missing $dumper"; exit 1; }
+	"$dumper"
+}
+
+cmd_clear_trial() {
+	rm -f "$TRIAL_FLAG"
+	sync
+	log "Cleared $TRIAL_FLAG"
+}
+
+case "${1:-}" in
+	status)       cmd_status ;;
+	test-abi)     cmd_test_abi ;;
+	dry-run)      cmd_dry_run ;;
+	boot-once)    cmd_boot_once ;;
+	auto-boot)    cmd_auto_boot ;;
+	enable-auto)  cmd_enable_auto ;;
+	disable-auto) cmd_disable_auto ;;
+	dump-log)     cmd_dump_log ;;
+	clear-trial)  cmd_clear_trial ;;
+	*)
+		echo "Usage: $0 {status|test-abi|dry-run|boot-once|auto-boot|enable-auto|disable-auto|dump-log|clear-trial}"
+		exit 2
+		;;
+esac

@@ -1,0 +1,38 @@
+#!/bin/sh
+# Isolated Linux 6.18 UCI defaults for Xiaomi BE6500 Pro (RD08).
+# Sets LAN to 192.168.31.1/24 (matches stock LAN subnet for seamless fallback),
+# ensures firewall4 (nftables) is active, enables BPF sysctl & /sys/fs/bpf,
+# and keeps PPE flow offload disabled by default so dae/sing-box eBPF sees LAN flows.
+
+. /lib/functions.sh
+
+# 1. Keep LAN IP consistent with stock (192.168.31.1) so switching kernels stays transparent
+if [ "$(uci -q get network.lan.ipaddr)" != "192.168.31.1" ]; then
+	uci set network.lan.ipaddr='192.168.31.1'
+	uci set network.lan.netmask='255.255.255.0'
+	uci commit network
+fi
+
+# 2. Ensure firewall4 defaults do not enable flow_offloading (conflicts with eBPF TPROXY/dae)
+uci set firewall.@defaults[0].flow_offloading='0'
+uci set firewall.@defaults[0].flow_offloading_hw='0'
+uci commit firewall
+
+# 3. Enable BPF JIT & cgroup2 compatibility sysctls
+cat > /etc/sysctl.d/99-rd08-ebpf.conf << 'EOF'
+net.core.bpf_jit_enable=1
+net.core.bpf_jit_harden=0
+net.ipv4.ip_forward=1
+net.ipv6.conf.all.forwarding=1
+EOF
+
+# 4. Ensure /sys/fs/bpf mount helper in rc.local
+if ! grep -q '/sys/fs/bpf' /etc/rc.local 2>/dev/null; then
+	sed -i '/^exit 0/i mountpoint -q /sys/fs/bpf || mount -t bpf bpf /sys/fs/bpf' /etc/rc.local 2>/dev/null || true
+fi
+
+# 5. Disable hardware flow offload in procd/firewall if present and ensure healthcheck enabled
+chmod +x /etc/init.d/rd08-healthcheck 2>/dev/null || true
+/etc/init.d/rd08-healthcheck enable 2>/dev/null || true
+
+exit 0

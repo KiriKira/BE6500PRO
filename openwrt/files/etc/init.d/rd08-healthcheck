@@ -1,0 +1,42 @@
+#!/bin/sh /etc/rc.common
+# Confirm healthy boot after kexec -> Linux 6.18 and clear auto-rollback trial latch.
+
+START=99
+
+TRIAL_FLAG="/mnt/other_vol/openwrt/state/kexec_trial"
+
+set_led_white_ready() {
+	for p in /sys/class/leds/*orange*; do
+		[ -d "$p" ] && echo 0 > "$p/brightness" 2>/dev/null || true
+	done
+	for p in /sys/class/leds/*white*; do
+		[ -d "$p" ] && echo 1 > "$p/brightness" 2>/dev/null || true
+	done
+}
+
+start() {
+	(
+		# Wait until br-lan has 192.168.31.1 and dropbear is listening before confirming health
+		local tries=0
+		while [ "$tries" -lt 45 ]; do
+			if ip -4 addr show dev br-lan 2>/dev/null | grep -q '192.168.31.1/' && \
+			   pidof dropbear >/dev/null 2>&1; then
+				break
+			fi
+			tries=$((tries + 1))
+			sleep 1
+		done
+
+		# Hold stability window before declaring kexec trial successful
+		sleep 25
+		if ip -4 addr show dev br-lan 2>/dev/null | grep -q '192.168.31.1/' && \
+		   pidof dropbear >/dev/null 2>&1; then
+			set_led_white_ready
+			if [ -f "$TRIAL_FLAG" ]; then
+				rm -f "$TRIAL_FLAG"
+				sync
+				logger -t rd08-healthcheck "OpenWrt 6.18 healthy; cleared kexec_trial latch"
+			fi
+		fi
+	) &
+}

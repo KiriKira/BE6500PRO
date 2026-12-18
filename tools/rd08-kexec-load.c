@@ -1,0 +1,556 @@
+#define _GNU_SOURCE
+#include "../include/rd08_kexec_uapi.h"
+#include "fdt_patch.h"
+
+#include <errno.h>
+#include <fcntl.h>
+#include <inttypes.h>
+#include <linux/watchdog.h>
+#include <sched.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/ioctl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#define ARM64_IMAGE_MAGIC 0x644d5241U /* "ARM\x64" LE */
+#define ALIGN_UP(x, a)    (((x) + ((a) - 1ULL)) & ~((a) - 1ULL))
+
+struct arm64_image_header {
+	uint32_t code0;
+	uint32_t code1;
+	uint64_t text_offset;
+	uint64_t image_size;
+	uint64_t flags;
+	uint64_t res2;
+	uint64_t res3;
+	uint64_t res4;
+	uint32_t magic;
+	uint32_t res5;
+};
+
+struct mem_range {
+	uint64_t start;
+	uint64_t end; /* inclusive */
+};
+
+static int read_entire_file(const char *path, uint8_t **out_buf, size_t *out_len)
+{
+	int fd = open(path, O_RDONLY);
+	struct stat st;
+	uint8_t *buf;
+	size_t off = 0;
+
+	if (fd < 0)
+		return -errno;
+	if (fstat(fd, &st) != 0 || st.st_size <= 0) {
+		int err = errno ? -errno : -EINVAL;
+		close(fd);
+		return err;
+	}
+	buf = malloc((size_t)st.st_size);
+	if (!buf) {
+		close(fd);
+		return -ENOMEM;
+	}
+	while (off < (size_t)st.st_size) {
+		ssize_t n = read(fd, buf + off, (size_t)st.st_size - off);
+		if (n < 0) {
+			if (errno == EINTR) continue;
+			int err = -errno;
+			free(buf);
+			close(fd);
+			return err;
+		}
+		if (n == 0)
+			break;
+		off += (size_t)n;
+	}
+	close(fd);
+	if (off != (size_t)st.st_size) {
+		free(buf);
+		return -EIO;
+	}
+	*out_buf = buf;
+	*out_len = off;
+	return 0;
+}
+
+static int parse_iomem(const char *path,
+                       struct mem_range *ram, size_t *n_ram,
+                       struct mem_range *rsv, size_t *n_rsv, size_t max_n)
+{
+	FILE *fp = fopen(path, "r");
+	char line[512];
+	int in_sysram = 0;
+
+	if (!fp)
+		return -errno;
+
+	*n_ram = 0;
+	*n_rsv = 0;
+
+	while (fgets(line, sizeof(line), fp)) {
+		uint64_t s = 0, e = 0;
+		char *colon = strchr(line, ':');
+		int indented = (line[0] == ' ' || line[0] == '\t');
+		if (!colon)
+			continue;
+		if (sscanf(line, " %llx-%llx", (unsigned long long *)&s, (unsigned long long *)&e) != 2)
+			continue;
+
+		if (!indented) {
+			in_sysram = (strstr(colon + 1, "System RAM") != NULL);
+			if (in_sysram && *n_ram < max_n) {
+				ram[*n_ram].start = s;
+				ram[*n_ram].end = e;
+				(*n_ram)++;
+			}
+		} else if (in_sysram) {
+			if (strstr(colon + 1, "reserved") && *n_rsv < max_n) {
+				rsv[*n_rsv].start = s;
+				rsv[*n_rsv].end = e;
+				(*n_rsv)++;
+			}
+		}
+	}
+	fclose(fp);
+	return (*n_ram > 0) ? 0 : -EINVAL;
+}
+
+static int validate_pa_range(const char *label, uint64_t pa, uint64_t size,
+                             const struct mem_range *ram, size_t n_ram,
+                             const struct mem_range *rsv, size_t n_rsv)
+{
+	uint64_t end;
+	size_t i;
+	int inside_ram = 0;
+
+	if (size == 0)
+		return 0;
+	end = pa + size - 1ULL;
+	if (end < pa) {
+		fprintf(stderr, "ERROR: %s range overflow\n", label);
+		return -EINVAL;
+	}
+	if (pa < RD08_SAFE_RAM_START || (pa + size) > RD08_SAFE_RAM_END) {
+		fprintf(stderr, "ERROR: %s [0x%llx..0x%llx) outside safe RD08 RAM [0x%llx..0x%llx)\n",
+		        label, (unsigned long long)pa, (unsigned long long)(pa + size),
+		        (unsigned long long)RD08_SAFE_RAM_START, (unsigned long long)RD08_SAFE_RAM_END);
+		return -EINVAL;
+	}
+	if (pa < (RD08_RAMOOPS_ADDR + RD08_RAMOOPS_SIZE) && (pa + size) > RD08_RAMOOPS_ADDR) {
+		fprintf(stderr, "ERROR: %s overlaps ramoops@0x%llx\n", label, (unsigned long long)RD08_RAMOOPS_ADDR);
+		return -EINVAL;
+	}
+	for (i = 0; i < n_ram; i++) {
+		if (pa >= ram[i].start && end <= ram[i].end) {
+			inside_ram = 1;
+			break;
+		}
+	}
+	if (!inside_ram) {
+		fprintf(stderr, "ERROR: %s [0x%llx..0x%llx] not inside any /proc/iomem System RAM span\n",
+		        label, (unsigned long long)pa, (unsigned long long)end);
+		return -EINVAL;
+	}
+	for (i = 0; i < n_rsv; i++) {
+		if (pa <= rsv[i].end && end >= rsv[i].start) {
+			fprintf(stderr, "ERROR: %s [0x%llx..0x%llx] overlaps reserved region [0x%llx..0x%llx]\n",
+			        label, (unsigned long long)pa, (unsigned long long)end,
+			        (unsigned long long)rsv[i].start, (unsigned long long)rsv[i].end);
+			return -EINVAL;
+		}
+	}
+	return 0;
+}
+
+static uint64_t lookup_kallsyms(const char *path, const char *sym_name)
+{
+	FILE *fp = fopen(path, "r");
+	char line[512];
+	uint64_t addr = 0;
+
+	if (!fp)
+		return 0;
+	while (fgets(line, sizeof(line), fp)) {
+		uint64_t a = 0;
+		char type = 0;
+		char name[256] = {0};
+		if (sscanf(line, "%llx %c %255s", (unsigned long long *)&a, &type, name) == 3) {
+			if (strcmp(name, sym_name) == 0) {
+				addr = a;
+				break;
+			}
+		}
+	}
+	fclose(fp);
+	return addr;
+}
+
+static int ensure_single_cpu0(void)
+{
+	FILE *fp;
+	char buf[64] = {0};
+	cpu_set_t set;
+	int cpu;
+
+	for (cpu = 1; cpu < 8; cpu++) {
+		char p[128];
+		int fd;
+		snprintf(p, sizeof(p), "/sys/devices/system/cpu/cpu%d/online", cpu);
+		fd = open(p, O_WRONLY);
+		if (fd >= 0) {
+			ssize_t w = write(fd, "0", 1);
+			(void)w;
+			close(fd);
+		}
+	}
+
+	fp = fopen("/sys/devices/system/cpu/online", "r");
+	if (!fp) {
+		perror("fopen(/sys/devices/system/cpu/online)");
+		return -1;
+	}
+	if (!fgets(buf, sizeof(buf), fp)) {
+		fclose(fp);
+		return -1;
+	}
+	fclose(fp);
+
+	buf[strcspn(buf, "\r\n")] = '\0';
+	if (strcmp(buf, "0") != 0) {
+		fprintf(stderr, "ERROR: secondary CPUs still online ('%s')\n", buf);
+		return -1;
+	}
+
+	CPU_ZERO(&set);
+	CPU_SET(0, &set);
+	if (sched_setaffinity(0, sizeof(set), &set) != 0) {
+		perror("sched_setaffinity(CPU0)");
+		return -1;
+	}
+	return 0;
+}
+
+static int arm_watchdog_fd(int wdt_sec)
+{
+	int fd;
+	int timeout = wdt_sec;
+
+	if (wdt_sec <= 0)
+		return -1;
+	fd = open("/dev/watchdog0", O_RDWR);
+	if (fd < 0)
+		fd = open("/dev/watchdog", O_RDWR);
+	if (fd < 0) {
+		if (errno == EBUSY) {
+			fprintf(stderr, "INFO: /dev/watchdog0 already owned by procd; hardware WDT will be kicked via MMIO before jump\n");
+		} else {
+			perror("WARN: cannot open /dev/watchdog0");
+		}
+		return -1;
+	}
+	if (ioctl(fd, WDIOC_SETTIMEOUT, &timeout) != 0)
+		perror("WARN: WDIOC_SETTIMEOUT");
+	if (ioctl(fd, WDIOC_KEEPALIVE, 0) != 0)
+		perror("WARN: WDIOC_KEEPALIVE");
+	/* Intentionally keep fd open until kexec jumps without returning */
+	return fd;
+}
+
+static void usage(const char *argv0)
+{
+	fprintf(stderr,
+		"Usage: %s --kernel <Image> --dtb <rd08.dtb> [options]\n"
+		"  --initrd <path>          Optional initramfs cpio/cpio.zst\n"
+		"  --cmdline <str>          Kernel bootargs\n"
+		"  --entry <hex>            2MB-aligned base PA (default 0x%llx)\n"
+		"  --dtb-addr <hex>         DTB PA (0 = auto after kernel BSS)\n"
+		"  --initrd-addr <hex>      Initrd PA (0 = auto after DTB)\n"
+		"  --wdt-sec <sec>          Watchdog timeout seconds (default 90, 0=off)\n"
+		"  --skip-dev-shutdown      Skip kernel device_shutdown()\n"
+		"  --skip-syscore           Skip kernel syscore_shutdown()\n"
+		"  --iomem <path>           Override /proc/iomem (for testing)\n"
+		"  --kallsyms <path>        Override /proc/kallsyms (for testing)\n"
+		"  --dry-run                Validate memory layout, FDT & syms only\n"
+		"  --exec                   Load into /dev/rd08_kexec and boot\n",
+		argv0, (unsigned long long)RD08_DEFAULT_ENTRY_PA);
+}
+
+int main(int argc, char **argv)
+{
+	const char *kernel_path = NULL, *dtb_path = NULL, *initrd_path = NULL;
+	const char *cmdline = "console=ttyMSM0,115200n8 earlycon loglevel=7";
+	const char *iomem_path = "/proc/iomem";
+	const char *kallsyms_path = "/proc/kallsyms";
+	uint64_t entry_base_pa = RD08_DEFAULT_ENTRY_PA;
+	uint64_t dtb_pa = 0, initrd_pa = 0;
+	int wdt_sec = 90;
+	int do_dry_run = 0, do_exec = 0;
+	int skip_dev_shut = 0, skip_syscore = 0;
+	int i;
+
+	uint8_t *kern_buf = NULL, *dtb_buf = NULL, *initrd_buf = NULL, *patched_dtb = NULL;
+	size_t kern_len = 0, dtb_len = 0, initrd_len = 0, patched_dtb_len = 0;
+	struct arm64_image_header hdr;
+	uint64_t kernel_load_pa, kernel_mem_sz, kernel_end_pa;
+	struct mem_range ram[32], rsv[64];
+	size_t n_ram = 0, n_rsv = 0;
+	struct rd08_kexec_syms syms;
+	uint64_t window_start, window_end;
+
+	for (i = 1; i < argc; i++) {
+		if (strcmp(argv[i], "--kernel") == 0 && i + 1 < argc) kernel_path = argv[++i];
+		else if (strcmp(argv[i], "--dtb") == 0 && i + 1 < argc) dtb_path = argv[++i];
+		else if (strcmp(argv[i], "--initrd") == 0 && i + 1 < argc) initrd_path = argv[++i];
+		else if (strcmp(argv[i], "--cmdline") == 0 && i + 1 < argc) cmdline = argv[++i];
+		else if (strcmp(argv[i], "--entry") == 0 && i + 1 < argc) entry_base_pa = strtoull(argv[++i], NULL, 0);
+		else if (strcmp(argv[i], "--dtb-addr") == 0 && i + 1 < argc) dtb_pa = strtoull(argv[++i], NULL, 0);
+		else if (strcmp(argv[i], "--initrd-addr") == 0 && i + 1 < argc) initrd_pa = strtoull(argv[++i], NULL, 0);
+		else if (strcmp(argv[i], "--wdt-sec") == 0 && i + 1 < argc) wdt_sec = atoi(argv[++i]);
+		else if (strcmp(argv[i], "--iomem") == 0 && i + 1 < argc) iomem_path = argv[++i];
+		else if (strcmp(argv[i], "--kallsyms") == 0 && i + 1 < argc) kallsyms_path = argv[++i];
+		else if (strcmp(argv[i], "--skip-dev-shutdown") == 0) skip_dev_shut = 1;
+		else if (strcmp(argv[i], "--skip-syscore") == 0) skip_syscore = 1;
+		else if (strcmp(argv[i], "--dry-run") == 0) do_dry_run = 1;
+		else if (strcmp(argv[i], "--exec") == 0) do_exec = 1;
+		else {
+			usage(argv[0]);
+			return 2;
+		}
+	}
+
+	if (!kernel_path || !dtb_path || (!do_dry_run && !do_exec)) {
+		usage(argv[0]);
+		return 2;
+	}
+
+	if (read_entire_file(kernel_path, &kern_buf, &kern_len) != 0) {
+		fprintf(stderr, "ERROR: failed to read kernel '%s'\n", kernel_path);
+		return 1;
+	}
+	if (kern_len < sizeof(hdr)) {
+		fprintf(stderr, "ERROR: kernel image too small (%zu bytes)\n", kern_len);
+		return 1;
+	}
+	memcpy(&hdr, kern_buf, sizeof(hdr));
+	if (hdr.magic != ARM64_IMAGE_MAGIC) {
+		fprintf(stderr, "ERROR: invalid ARM64 Image magic 0x%08x (expected 0x%08x; decompress Image.gz first)\n",
+		        hdr.magic, ARM64_IMAGE_MAGIC);
+		return 1;
+	}
+	if ((entry_base_pa & ((2ULL << 20) - 1ULL)) != 0ULL) {
+		fprintf(stderr, "ERROR: --entry 0x%llx must be 2 MiB aligned\n", (unsigned long long)entry_base_pa);
+		return 1;
+	}
+
+	kernel_load_pa = entry_base_pa + hdr.text_offset;
+	kernel_mem_sz = (hdr.image_size > kern_len) ? hdr.image_size : (uint64_t)kern_len;
+	kernel_end_pa = ALIGN_UP(kernel_load_pa + kernel_mem_sz, 0x10000ULL);
+
+	if (read_entire_file(dtb_path, &dtb_buf, &dtb_len) != 0) {
+		fprintf(stderr, "ERROR: failed to read dtb '%s'\n", dtb_path);
+		return 1;
+	}
+	if (initrd_path) {
+		if (read_entire_file(initrd_path, &initrd_buf, &initrd_len) != 0) {
+			fprintf(stderr, "ERROR: failed to read initrd '%s'\n", initrd_path);
+			return 1;
+		}
+	}
+
+	if (dtb_pa == 0)
+		dtb_pa = kernel_end_pa;
+	if ((dtb_pa & 7ULL) != 0ULL) {
+		fprintf(stderr, "ERROR: dtb address 0x%llx must be 8-byte aligned\n", (unsigned long long)dtb_pa);
+		return 1;
+	}
+
+	/* Measure patched DTB size cleanly before auto-placing initrd */
+	if (initrd_buf && initrd_pa == 0) {
+		uint8_t *tmp_dtb = NULL;
+		size_t tmp_len = 0;
+		if (fdt_patch_chosen(dtb_buf, dtb_len, cmdline,
+		                     dtb_pa + 0x10000ULL, dtb_pa + 0x20000ULL,
+		                     &tmp_dtb, &tmp_len) != 0) {
+			fprintf(stderr, "ERROR: invalid or corrupt DTB '%s'\n", dtb_path);
+			return 1;
+		}
+		initrd_pa = ALIGN_UP(dtb_pa + tmp_len, 0x10000ULL);
+		free(tmp_dtb);
+	}
+
+	if (fdt_patch_chosen(dtb_buf, dtb_len, cmdline,
+	                     initrd_buf ? initrd_pa : 0ULL,
+	                     initrd_buf ? (initrd_pa + initrd_len) : 0ULL,
+	                     &patched_dtb, &patched_dtb_len) != 0) {
+		fprintf(stderr, "ERROR: invalid or corrupt DTB '%s'\n", dtb_path);
+		return 1;
+	}
+
+	if (initrd_buf && initrd_pa < dtb_pa + patched_dtb_len && initrd_pa + initrd_len > dtb_pa) {
+		fprintf(stderr, "ERROR: patched DTB overlaps initrd\n");
+		return 1;
+	}
+
+	if (parse_iomem(iomem_path, ram, &n_ram, rsv, &n_rsv, 64) != 0) {
+		fprintf(stderr, "ERROR: failed to parse iomem '%s'\n", iomem_path);
+		return 1;
+	}
+
+	if (validate_pa_range("kernel", kernel_load_pa, kernel_mem_sz, ram, n_ram, rsv, n_rsv) != 0 ||
+	    validate_pa_range("dtb", dtb_pa, patched_dtb_len, ram, n_ram, rsv, n_rsv) != 0)
+		return 1;
+
+	if (initrd_buf &&
+	    validate_pa_range("initrd", initrd_pa, initrd_len, ram, n_ram, rsv, n_rsv) != 0)
+		return 1;
+
+	/* Check pairwise segment overlap against kernel BSS */
+	if (dtb_pa < kernel_load_pa + kernel_mem_sz && dtb_pa + patched_dtb_len > kernel_load_pa) {
+		fprintf(stderr, "ERROR: DTB [0x%llx..0x%llx) overlaps kernel+BSS [0x%llx..0x%llx)\n",
+		        (unsigned long long)dtb_pa, (unsigned long long)(dtb_pa + patched_dtb_len),
+		        (unsigned long long)kernel_load_pa, (unsigned long long)(kernel_load_pa + kernel_mem_sz));
+		return 1;
+	}
+	if (initrd_buf &&
+	    initrd_pa < kernel_load_pa + kernel_mem_sz && initrd_pa + initrd_len > kernel_load_pa) {
+		fprintf(stderr, "ERROR: initrd overlaps kernel+BSS\n");
+		return 1;
+	}
+
+	memset(&syms, 0, sizeof(syms));
+	syms.device_shutdown = lookup_kallsyms(kallsyms_path, "device_shutdown");
+	syms.syscore_shutdown = lookup_kallsyms(kallsyms_path, "syscore_shutdown");
+	syms.gic_cpu_if_down = lookup_kallsyms(kallsyms_path, "gic_cpu_if_down");
+	syms.flush_dcache_area = lookup_kallsyms(kallsyms_path, "__flush_dcache_area");
+	syms.smp_send_stop = lookup_kallsyms(kallsyms_path, "smp_send_stop");
+	syms.__ioremap = lookup_kallsyms(kallsyms_path, "__ioremap");
+	syms.iounmap = lookup_kallsyms(kallsyms_path, "iounmap");
+
+	window_start = kernel_load_pa;
+	window_end = dtb_pa + patched_dtb_len;
+	if (initrd_buf && initrd_pa + initrd_len > window_end)
+		window_end = initrd_pa + initrd_len;
+	if (kernel_load_pa + kernel_mem_sz > window_end)
+		window_end = kernel_load_pa + kernel_mem_sz;
+
+	printf("rd08-kexec-load plan:\n");
+	printf("  kernel : file=%zu bytes text_off=0x%llx image_size=0x%llx -> PA 0x%llx\n",
+	       kern_len, (unsigned long long)hdr.text_offset,
+	       (unsigned long long)kernel_mem_sz, (unsigned long long)kernel_load_pa);
+	printf("  dtb    : %zu bytes -> PA 0x%llx\n", patched_dtb_len, (unsigned long long)dtb_pa);
+	if (initrd_buf)
+		printf("  initrd : %zu bytes -> PA 0x%llx\n", initrd_len, (unsigned long long)initrd_pa);
+	printf("  window : [0x%llx .. 0x%llx)\n", (unsigned long long)window_start, (unsigned long long)window_end);
+	printf("  syms   : dev_shut=0x%llx syscore=0x%llx gic=0x%llx flush=0x%llx ioremap=0x%llx\n",
+	       (unsigned long long)syms.device_shutdown, (unsigned long long)syms.syscore_shutdown,
+	       (unsigned long long)syms.gic_cpu_if_down, (unsigned long long)syms.flush_dcache_area,
+	       (unsigned long long)syms.__ioremap);
+
+	if (do_dry_run && !do_exec) {
+		printf("DRY-RUN PASSED.\n");
+		free(kern_buf);
+		free(dtb_buf);
+		free(initrd_buf);
+		free(patched_dtb);
+		return 0;
+	}
+
+	if (ensure_single_cpu0() != 0)
+		return 1;
+
+	{
+		int kfd = open("/dev/rd08_kexec", O_RDWR);
+		int wfd = -1;
+		struct rd08_kexec_boot boot;
+		struct rd08_kexec_segment seg;
+
+		if (kfd < 0) {
+			perror("open(/dev/rd08_kexec)");
+			return 1;
+		}
+		if (ioctl(kfd, RD08_KEXEC_IOC_RESET, 0) != 0) {
+			perror("RD08_KEXEC_IOC_RESET");
+			close(kfd);
+			return 1;
+		}
+		if (ioctl(kfd, RD08_KEXEC_IOC_SET_SYMS, &syms) != 0) {
+			perror("RD08_KEXEC_IOC_SET_SYMS");
+			close(kfd);
+			return 1;
+		}
+
+		memset(&boot, 0, sizeof(boot));
+		boot.entry_pa = kernel_load_pa;
+		boot.dtb_pa = dtb_pa;
+		boot.range_start = window_start;
+		boot.range_end = window_end;
+		boot.wdt_timeout_sec = (uint32_t)wdt_sec;
+		if (skip_dev_shut) boot.flags |= RD08_BOOT_FLAG_SKIP_DEV_SHUTDOWN;
+		if (skip_syscore)  boot.flags |= RD08_BOOT_FLAG_SKIP_SYSCORE;
+		if (wdt_sec > 0)   boot.flags |= RD08_BOOT_FLAG_PING_WDT;
+
+		if (ioctl(kfd, RD08_KEXEC_IOC_SET_BOOT, &boot) != 0) {
+			perror("RD08_KEXEC_IOC_SET_BOOT");
+			close(kfd);
+			return 1;
+		}
+
+		memset(&seg, 0, sizeof(seg));
+		seg.dst_pa = kernel_load_pa;
+		seg.size = kern_len;
+		seg.user_buf = (uint64_t)(uintptr_t)kern_buf;
+		if (ioctl(kfd, RD08_KEXEC_IOC_ADD_SEGMENT, &seg) != 0) {
+			perror("RD08_KEXEC_IOC_ADD_SEGMENT(kernel)");
+			close(kfd);
+			return 1;
+		}
+
+		memset(&seg, 0, sizeof(seg));
+		seg.dst_pa = dtb_pa;
+		seg.size = patched_dtb_len;
+		seg.user_buf = (uint64_t)(uintptr_t)patched_dtb;
+		if (ioctl(kfd, RD08_KEXEC_IOC_ADD_SEGMENT, &seg) != 0) {
+			perror("RD08_KEXEC_IOC_ADD_SEGMENT(dtb)");
+			close(kfd);
+			return 1;
+		}
+
+		if (initrd_buf) {
+			memset(&seg, 0, sizeof(seg));
+			seg.dst_pa = initrd_pa;
+			seg.size = initrd_len;
+			seg.user_buf = (uint64_t)(uintptr_t)initrd_buf;
+			if (ioctl(kfd, RD08_KEXEC_IOC_ADD_SEGMENT, &seg) != 0) {
+				perror("RD08_KEXEC_IOC_ADD_SEGMENT(initrd)");
+				close(kfd);
+				return 1;
+			}
+		}
+
+		if (wdt_sec > 0)
+			wfd = arm_watchdog_fd(wdt_sec);
+
+		fflush(stdout);
+		fflush(stderr);
+		sync();
+
+		if (ioctl(kfd, RD08_KEXEC_IOC_EXEC, 0) != 0) {
+			perror("RD08_KEXEC_IOC_EXEC");
+			close(kfd);
+			return 1;
+		}
+		if (wfd >= 0)
+			close(wfd);
+		close(kfd);
+	}
+
+	free(kern_buf);
+	free(dtb_buf);
+	free(initrd_buf);
+	free(patched_dtb);
+	return 0;
+}
