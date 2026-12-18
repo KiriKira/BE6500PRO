@@ -20,14 +20,49 @@ typedef signed long long int64_t;
  *   0x49b00000 - 0x562fffff (MUST NEVER BE TOUCHED)
  * Continuous safe System RAM window:
  *   0x56300000 - 0x7f6fffff
- * We carve out 0x7e000000 - 0x7e100000 (1 MiB) for pstore/ramoops,
- * and stop below 0x7e000000 to avoid upper firmware reservations (0x7e4f4000+).
+ * We carve out:
+ *   0x7e000000 - 0x7e0fffff (1 MiB): pstore/ramoops console & panic ring buffer
+ *   0x7e100000 - 0x7e100fff (4 KiB): kexec Flight Recorder (trace across warm reboot)
+ * and stop kernel/dtb/initrd placement below 0x7e000000 to avoid upper firmware
+ * reservations (0x7e4f4000+).
  */
 #define RD08_SAFE_RAM_START       0x56300000ULL
 #define RD08_SAFE_RAM_END         0x7e000000ULL
 
 #define RD08_RAMOOPS_ADDR         0x7e000000ULL
 #define RD08_RAMOOPS_SIZE         0x00100000ULL
+
+#define RD08_TRACE_PHYS_ADDR      0x7e100000ULL
+#define RD08_TRACE_SIZE           0x00001000ULL
+#define RD08_TRACE_MAGIC          0x54384452U /* "RD8T" LE */
+
+#define RD08_STAGE_CANARY         0U
+#define RD08_STAGE_EXEC_ENTER     1U
+#define RD08_STAGE_DEV_SHUTDOWN   2U
+#define RD08_STAGE_SYSCORE        3U
+#define RD08_STAGE_GIC_DOWN       4U
+#define RD08_STAGE_BRANCH_TRAMP   5U
+#define RD08_STAGE_TRAMP_MMU_OFF  7U
+#define RD08_STAGE_TRAMP_COPIED   8U
+#define RD08_STAGE_TRAMP_JUMPING  9U
+
+struct rd08_kexec_trace {
+	uint32_t magic;        /* +0x00 */
+	uint32_t stage;        /* +0x04 */
+	uint32_t nr_pages;     /* +0x08 */
+	uint32_t current_el;   /* +0x0c */
+	uint64_t entry_pa;     /* +0x10 */
+	uint64_t dtb_pa;       /* +0x18 */
+	uint64_t tramp_pa;     /* +0x20 */
+	uint64_t pgd_pa;       /* +0x28 */
+	uint64_t sctlr_el1;    /* +0x30 */
+	uint64_t tcr_el1;      /* +0x38 */
+	uint64_t bytes_copied; /* +0x40 */
+	uint64_t kernel_hdr0;  /* +0x48 */
+	uint32_t kernel_magic; /* +0x50 */
+	uint32_t dtb_magic;    /* +0x54 */
+	uint64_t canary_ts;    /* +0x58 */
+};
 
 /* Default safe staging physical addresses inside 660 MiB window */
 #define RD08_DEFAULT_ENTRY_PA     0x58000000ULL

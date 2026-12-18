@@ -9,6 +9,33 @@ rd08_find_mtd_index() {
 	awk -F: -v target="\"$name\"" '$0 ~ target { sub(/^mtd/, "", $1); print $1; exit }' /proc/mtd
 }
 
+rd08_led_solid_orange() {
+	local p
+	for p in /sys/class/leds/*white*; do
+		[ -d "$p" ] && echo 0 > "$p/brightness" 2>/dev/null || true
+	done
+	for p in /sys/class/leds/*orange*; do
+		if [ -d "$p" ]; then
+			echo none > "$p/trigger" 2>/dev/null || true
+			echo 1 > "$p/brightness" 2>/dev/null || true
+		fi
+	done
+}
+
+rd08_write_preinit_log() {
+	local owrt_root="$1"
+	local msg="$2"
+	local log_file="$owrt_root/state/last_618_preinit.log"
+	{
+		echo "=== RD08 6.18 Preinit ==="
+		uname -a 2>/dev/null || true
+		cat /proc/cmdline 2>/dev/null || true
+		echo "status: $msg"
+		df -h /mnt/other_vol 2>/dev/null || true
+	} > "$log_file" 2>/dev/null || true
+	sync
+}
+
 rd08_setup_isolated_overlay() {
 	local mtd_idx ubi_dev avail_kb
 	local mnt_point="/mnt/other_vol"
@@ -57,6 +84,9 @@ rd08_setup_isolated_overlay() {
 		return 0
 	fi
 
+	# Instant visual milestone: Linux 6.18 + initramfs + UBIFS preinit reached
+	rd08_led_solid_orange
+
 	# Enforce >= 4096 KiB free safety floor so stock /data/other_vol never fills up
 	avail_kb="$(df -k "$mnt_point" | awk 'NR==2 {print $4}')"
 	if [ -n "$avail_kb" ] && [ "$avail_kb" -lt 4096 ]; then
@@ -71,8 +101,10 @@ rd08_setup_isolated_overlay() {
 		-o "lowerdir=/etc,upperdir=$owrt_root/upper/etc,workdir=$owrt_root/work/etc" \
 		/etc >/dev/kmsg 2>&1; then
 		echo "[rd08-preinit] Mounted isolated /etc overlay from $owrt_root" > /dev/kmsg
+		rd08_write_preinit_log "$owrt_root" "mounted /etc overlay (avail=${avail_kb:-?}k)"
 	else
 		echo "[rd08-preinit] WARN: overlayfs mount on /etc failed; using RAM /etc" > /dev/kmsg
+		rd08_write_preinit_log "$owrt_root" "overlay mount failed; fallback RAM /etc"
 	fi
 }
 

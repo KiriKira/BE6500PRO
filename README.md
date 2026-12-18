@@ -25,11 +25,11 @@ rd08-kexec-openwrt/
 ├── tools/
 │   ├── fdt_patch.{c,h}                 # FDT /chosen (bootargs + initrd) 二进制补丁器
 │   ├── rd08-kexec-load.c               # ARM64 Image 校验 + /proc/iomem 安全检查 + 加载器
-│   ├── ramoops-dump.c                  # 看门狗回退后读取 0x7e000000 跨重启日志
+│   ├── ramoops-dump.c                  # 读取 0x7e000000 ramoops + 0x7e100000 kexec 黑匣子
 │   └── Makefile
 ├── scripts/
 │   ├── setup-toolchain.sh              # 下载/校验 Bootlin aarch64-musl 独立交叉工具链
-│   └── kexec-safe-boot.sh              # BusyBox ash 控制脚本 (status/test-abi/dry-run/boot-once/auto-boot/dump-log)
+│   └── kexec-safe-boot.sh              # BusyBox ash 控制脚本 (status/test-abi/test-persist/kmod-dry-run/dry-run/boot-once/auto-boot/dump-log)
 ├── openwrt/
 │   ├── dts/ipq5322-xiaomi-be6500-pro.dts # 1GB RAM + ramoops@7e000000 + GPIO39/37 LED + QCA8386 + ath12k
 │   ├── config/rd08-ebpf.config         # Linux 6.18 BTF/eBPF/CO-RE + firewall4(nftables) + dae + sing-box

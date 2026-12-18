@@ -189,11 +189,22 @@ static uint64_t lookup_kallsyms(const char *path, const char *sym_name)
 	return addr;
 }
 
+static int pin_cpu0_only(void)
+{
+	cpu_set_t set;
+	CPU_ZERO(&set);
+	CPU_SET(0, &set);
+	if (sched_setaffinity(0, sizeof(set), &set) != 0) {
+		perror("sched_setaffinity(CPU0)");
+		return -1;
+	}
+	return 0;
+}
+
 static int ensure_single_cpu0(void)
 {
 	FILE *fp;
 	char buf[64] = {0};
-	cpu_set_t set;
 	int cpu;
 
 	for (cpu = 1; cpu < 8; cpu++) {
@@ -225,13 +236,7 @@ static int ensure_single_cpu0(void)
 		return -1;
 	}
 
-	CPU_ZERO(&set);
-	CPU_SET(0, &set);
-	if (sched_setaffinity(0, sizeof(set), &set) != 0) {
-		perror("sched_setaffinity(CPU0)");
-		return -1;
-	}
-	return 0;
+	return pin_cpu0_only();
 }
 
 static int arm_watchdog_fd(int wdt_sec)
@@ -275,6 +280,7 @@ static void usage(const char *argv0)
 		"  --iomem <path>           Override /proc/iomem (for testing)\n"
 		"  --kallsyms <path>        Override /proc/kallsyms (for testing)\n"
 		"  --dry-run                Validate memory layout, FDT & syms only\n"
+		"  --kmod-dry-run           Exercise /dev/rd08_kexec staging & idmap without jumping\n"
 		"  --exec                   Load into /dev/rd08_kexec and boot\n",
 		argv0, (unsigned long long)RD08_DEFAULT_ENTRY_PA);
 }
@@ -288,7 +294,7 @@ int main(int argc, char **argv)
 	uint64_t entry_base_pa = RD08_DEFAULT_ENTRY_PA;
 	uint64_t dtb_pa = 0, initrd_pa = 0;
 	int wdt_sec = 90;
-	int do_dry_run = 0, do_exec = 0;
+	int do_dry_run = 0, do_kmod_dry_run = 0, do_exec = 0;
 	int skip_dev_shut = 0, skip_syscore = 0;
 	int i;
 
@@ -315,6 +321,7 @@ int main(int argc, char **argv)
 		else if (strcmp(argv[i], "--skip-dev-shutdown") == 0) skip_dev_shut = 1;
 		else if (strcmp(argv[i], "--skip-syscore") == 0) skip_syscore = 1;
 		else if (strcmp(argv[i], "--dry-run") == 0) do_dry_run = 1;
+		else if (strcmp(argv[i], "--kmod-dry-run") == 0) do_kmod_dry_run = 1;
 		else if (strcmp(argv[i], "--exec") == 0) do_exec = 1;
 		else {
 			usage(argv[0]);
@@ -322,7 +329,7 @@ int main(int argc, char **argv)
 		}
 	}
 
-	if (!kernel_path || !dtb_path || (!do_dry_run && !do_exec)) {
+	if (!kernel_path || !dtb_path || (!do_dry_run && !do_kmod_dry_run && !do_exec)) {
 		usage(argv[0]);
 		return 2;
 	}
@@ -450,7 +457,7 @@ int main(int argc, char **argv)
 	       (unsigned long long)syms.gic_cpu_if_down, (unsigned long long)syms.flush_dcache_area,
 	       (unsigned long long)syms.__ioremap);
 
-	if (do_dry_run && !do_exec) {
+	if (do_dry_run && !do_exec && !do_kmod_dry_run) {
 		printf("DRY-RUN PASSED.\n");
 		free(kern_buf);
 		free(dtb_buf);
@@ -459,14 +466,20 @@ int main(int argc, char **argv)
 		return 0;
 	}
 
-	if (ensure_single_cpu0() != 0)
-		return 1;
+	if (do_exec) {
+		if (ensure_single_cpu0() != 0)
+			return 1;
+	} else {
+		if (pin_cpu0_only() != 0)
+			return 1;
+	}
 
 	{
 		int kfd = open("/dev/rd08_kexec", O_RDWR);
 		int wfd = -1;
 		struct rd08_kexec_boot boot;
 		struct rd08_kexec_segment seg;
+		struct rd08_kexec_status kst;
 
 		if (kfd < 0) {
 			perror("open(/dev/rd08_kexec)");
@@ -491,7 +504,8 @@ int main(int argc, char **argv)
 		boot.wdt_timeout_sec = (uint32_t)wdt_sec;
 		if (skip_dev_shut) boot.flags |= RD08_BOOT_FLAG_SKIP_DEV_SHUTDOWN;
 		if (skip_syscore)  boot.flags |= RD08_BOOT_FLAG_SKIP_SYSCORE;
-		if (wdt_sec > 0)   boot.flags |= RD08_BOOT_FLAG_PING_WDT;
+		if (wdt_sec > 0 && do_exec) boot.flags |= RD08_BOOT_FLAG_PING_WDT;
+		if (!do_exec && do_kmod_dry_run) boot.flags |= RD08_BOOT_FLAG_DRY_RUN;
 
 		if (ioctl(kfd, RD08_KEXEC_IOC_SET_BOOT, &boot) != 0) {
 			perror("RD08_KEXEC_IOC_SET_BOOT");
@@ -531,7 +545,7 @@ int main(int argc, char **argv)
 			}
 		}
 
-		if (wdt_sec > 0)
+		if (do_exec && wdt_sec > 0)
 			wfd = arm_watchdog_fd(wdt_sec);
 
 		fflush(stdout);
@@ -542,6 +556,16 @@ int main(int argc, char **argv)
 			perror("RD08_KEXEC_IOC_EXEC");
 			close(kfd);
 			return 1;
+		}
+		if (!do_exec && do_kmod_dry_run) {
+			memset(&kst, 0, sizeof(kst));
+			if (ioctl(kfd, RD08_KEXEC_IOC_STATUS, &kst) == 0) {
+				printf("KMOD-DRY-RUN PASSED (nr_segments=%u nr_pages=%u EL=%u).\n",
+				       kst.nr_segments, kst.nr_pages, kst.current_el);
+			} else {
+				printf("KMOD-DRY-RUN PASSED.\n");
+			}
+			ioctl(kfd, RD08_KEXEC_IOC_RESET, 0);
 		}
 		if (wfd >= 0)
 			close(wfd);

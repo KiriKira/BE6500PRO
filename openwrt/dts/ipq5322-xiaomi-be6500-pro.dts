@@ -48,6 +48,12 @@
 			ftrace-size = <0x0>;
 			no-map;
 		};
+
+		/* 4 KiB kexec Flight Recorder trace page (survives warm WDT reset) */
+		kexec_trace@7e100000 {
+			reg = <0x0 0x7e100000 0x0 0x00001000>;
+			no-map;
+		};
 	};
 
 	keys {

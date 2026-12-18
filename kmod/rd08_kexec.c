@@ -2,6 +2,13 @@
 
 #define KEXEC_DEVICE_NAME "rd08_kexec"
 
+_Static_assert(sizeof(struct rd08_kexec_trace) == 0x60, "rd08_kexec_trace size mismatch");
+_Static_assert(__builtin_offsetof(struct rd08_kexec_trace, stage) == 0x04, "trace.stage offset");
+_Static_assert(__builtin_offsetof(struct rd08_kexec_trace, bytes_copied) == 0x40, "trace.bytes_copied offset");
+_Static_assert(__builtin_offsetof(struct rd08_kexec_trace, kernel_hdr0) == 0x48, "trace.kernel_hdr0 offset");
+_Static_assert(__builtin_offsetof(struct rd08_kexec_trace, kernel_magic) == 0x50, "trace.kernel_magic offset");
+_Static_assert(__builtin_offsetof(struct rd08_kexec_trace, dtb_magic) == 0x54, "trace.dtb_magic offset");
+
 /* Copy table entry (24 bytes, matches arm64_trampoline.S) */
 struct rd08_copy_entry {
 	uint64_t src_pa;
@@ -94,15 +101,16 @@ static int is_safe_dst_range(uint64_t pa, uint64_t size)
 		return 0;
 	if (pa < RD08_SAFE_RAM_START || end > RD08_SAFE_RAM_END)
 		return 0;
-	if (ranges_overlap(pa, end, RD08_RAMOOPS_ADDR, RD08_RAMOOPS_ADDR + RD08_RAMOOPS_SIZE))
+	if (ranges_overlap(pa, end, RD08_RAMOOPS_ADDR, RD08_TRACE_PHYS_ADDR + RD08_TRACE_SIZE))
 		return 0;
 	return 1;
 }
 
 /*
  * Allocate a 4KB kernel page whose hardware-translated physical address does NOT
- * fall into [avoid_start, avoid_end) or ramoops. Rejected pages are held temporarily
- * to defeat PCP LIFO reuse and freed once a valid page is obtained.
+ * fall into [avoid_start, avoid_end), ramoops, or kexec Flight Recorder trace page.
+ * Rejected pages are held temporarily to defeat PCP LIFO reuse and freed once
+ * a valid page is obtained.
  */
 static void *alloc_safe_page(uint64_t avoid_start, uint64_t avoid_end, uint64_t *out_pa)
 {
@@ -117,7 +125,7 @@ static void *alloc_safe_page(uint64_t avoid_start, uint64_t avoid_end, uint64_t 
 			break;
 		pa = arm64_va_to_pa_hw(pg);
 		if (pa != 0 &&
-		    !ranges_overlap(pa, pa + PAGE_SIZE, RD08_RAMOOPS_ADDR, RD08_RAMOOPS_ADDR + RD08_RAMOOPS_SIZE) &&
+		    !ranges_overlap(pa, pa + PAGE_SIZE, RD08_RAMOOPS_ADDR, RD08_TRACE_PHYS_ADDR + RD08_TRACE_SIZE) &&
 		    !(avoid_end > avoid_start && ranges_overlap(pa, pa + PAGE_SIZE, avoid_start, avoid_end))) {
 			chosen = pg;
 			break;
@@ -318,6 +326,16 @@ static void ping_kpss_watchdog_mapped(void *wdt_base)
 	}
 }
 
+static void trace_update(struct rd08_kexec_trace *tr, uint32_t stage)
+{
+	if (!tr)
+		return;
+	tr->stage = stage;
+	dsb_sy();
+	inline_flush_dcache_range(tr, sizeof(*tr));
+	dsb_sy();
+}
+
 static long handle_exec(void)
 {
 	uint64_t mpidr, tramp_size;
@@ -326,8 +344,10 @@ static long handle_exec(void)
 	uint64_t *pgd, *pmd;
 	uint64_t pgd_idx, pmd_idx, sect_base, sect_attr;
 	uint64_t tcr, sctlr;
+	uint64_t lin_off;
+	struct rd08_kexec_trace *tr = NULL;
 	struct rd08_alloc_node *n;
-	typedef void (*tramp_fn_t)(uint64_t copy_table_pa, uint64_t reserved, uint64_t entry_pa, uint64_t dtb_pa);
+	typedef void (*tramp_fn_t)(uint64_t copy_table_pa, uint64_t trace_pa, uint64_t entry_pa, uint64_t dtb_pa);
 
 	if (g_kexec.nr_segments == 0 || !g_kexec.boot_set || !g_kexec.table_head_pa)
 		return -EINVAL;
@@ -422,20 +442,46 @@ static long handle_exec(void)
 		return 0;
 	}
 
+	/* Map RAM Flight Recorder via linear offset validated against hardware AT S1E1R */
+	lin_off = (uint64_t)(uintptr_t)tramp_va - tramp_pa;
+	tr = (struct rd08_kexec_trace *)(uintptr_t)(RD08_TRACE_PHYS_ADDR + lin_off);
+	if (arm64_va_to_pa_hw(tr) != RD08_TRACE_PHYS_ADDR) {
+		printk(KERN_WARNING "rd08_kexec: linear map mismatch for trace PA 0x%llx; flight recorder disabled\n",
+		       (unsigned long long)RD08_TRACE_PHYS_ADDR);
+		tr = NULL;
+	} else {
+		memset(tr, 0, sizeof(*tr));
+		tr->magic = RD08_TRACE_MAGIC;
+		tr->nr_pages = g_kexec.nr_pages;
+		tr->current_el = (uint32_t)((arm64_read_sysreg_currentel() >> 2) & 3ULL);
+		tr->entry_pa = g_kexec.boot.entry_pa;
+		tr->dtb_pa = g_kexec.boot.dtb_pa;
+		tr->tramp_pa = tramp_pa;
+		tr->pgd_pa = pgd_pa;
+		tr->sctlr_el1 = arm64_read_sctlr_el1();
+		tr->tcr_el1 = arm64_read_tcr_el1();
+		trace_update(tr, RD08_STAGE_EXEC_ENTER);
+	}
+
 	/* Map watchdog MMIO before device_shutdown() / syscore_shutdown() */
 	wdt_base = map_kpss_watchdog();
 
-	if (!(g_kexec.boot.flags & RD08_BOOT_FLAG_SKIP_DEV_SHUTDOWN) && g_kexec.syms.device_shutdown)
+	if (!(g_kexec.boot.flags & RD08_BOOT_FLAG_SKIP_DEV_SHUTDOWN) && g_kexec.syms.device_shutdown) {
+		trace_update(tr, RD08_STAGE_DEV_SHUTDOWN);
 		((void (*)(void))(uintptr_t)g_kexec.syms.device_shutdown)();
+	}
 
-	if (!(g_kexec.boot.flags & RD08_BOOT_FLAG_SKIP_SYSCORE) && g_kexec.syms.syscore_shutdown)
+	if (!(g_kexec.boot.flags & RD08_BOOT_FLAG_SKIP_SYSCORE) && g_kexec.syms.syscore_shutdown) {
+		trace_update(tr, RD08_STAGE_SYSCORE);
 		((void (*)(void))(uintptr_t)g_kexec.syms.syscore_shutdown)();
+	}
 
 	/* Ensure hardware rollback watchdog gets a fresh full timeout before we jump */
 	ping_kpss_watchdog_mapped(wdt_base);
 
 	/* Mask all interrupts & disable GIC CPU interface */
 	__asm__ volatile("msr daifset, #0xf" : : : "memory");
+	trace_update(tr, RD08_STAGE_GIC_DOWN);
 	if (g_kexec.syms.gic_cpu_if_down)
 		((void (*)(int))(uintptr_t)g_kexec.syms.gic_cpu_if_down)(0);
 
@@ -467,8 +513,17 @@ static long handle_exec(void)
 		"isb\n"
 		: : "r"(tcr) : "memory");
 
+	if (tr) {
+		tr->sctlr_el1 = sctlr;
+		tr->tcr_el1 = tcr;
+		trace_update(tr, RD08_STAGE_BRANCH_TRAMP);
+	}
+
 	((tramp_fn_t)(uintptr_t)tramp_pa)(
-		g_kexec.table_head_pa, 0ULL, g_kexec.boot.entry_pa, g_kexec.boot.dtb_pa);
+		g_kexec.table_head_pa,
+		tr ? RD08_TRACE_PHYS_ADDR : 0ULL,
+		g_kexec.boot.entry_pa,
+		g_kexec.boot.dtb_pa);
 
 	/* Unreachable */
 	return -EFAULT;

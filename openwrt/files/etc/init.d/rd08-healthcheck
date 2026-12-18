@@ -1,41 +1,108 @@
 #!/bin/sh /etc/rc.common
-# Confirm healthy boot after kexec -> Linux 6.18 and clear auto-rollback trial latch.
+# Confirm healthy boot after kexec -> Linux 6.18, save diagnostics, and clear trial latch.
+# Auto-reboots to stock MiWiFi if br-lan IPv4 + dropbear do not come up within 60s.
 
 START=99
 
-TRIAL_FLAG="/mnt/other_vol/openwrt/state/kexec_trial"
+STATE_DIR="/mnt/other_vol/openwrt/state"
+TRIAL_FLAG="$STATE_DIR/kexec_trial"
+DIAG_LOG="$STATE_DIR/last_618_diag.log"
 
 set_led_white_ready() {
 	for p in /sys/class/leds/*orange*; do
-		[ -d "$p" ] && echo 0 > "$p/brightness" 2>/dev/null || true
+		if [ -d "$p" ]; then
+			echo none > "$p/trigger" 2>/dev/null || true
+			echo 0 > "$p/brightness" 2>/dev/null || true
+		fi
 	done
 	for p in /sys/class/leds/*white*; do
-		[ -d "$p" ] && echo 1 > "$p/brightness" 2>/dev/null || true
+		if [ -d "$p" ]; then
+			echo none > "$p/trigger" 2>/dev/null || true
+			echo 1 > "$p/brightness" 2>/dev/null || true
+		fi
 	done
+}
+
+net_and_ssh_ready() {
+	ip -4 addr show dev br-lan 2>/dev/null | grep -q 'inet ' && \
+		pidof dropbear >/dev/null 2>&1
+}
+
+write_diag_snapshot() {
+	local phase="$1"
+	local avail_kb
+
+	mountpoint -q /mnt/other_vol 2>/dev/null || return 0
+	avail_kb="$(df -k /mnt/other_vol | awk 'NR==2 {print $4}')"
+	if [ -n "$avail_kb" ] && [ "$avail_kb" -lt 4096 ]; then
+		return 0
+	fi
+	mkdir -p "$STATE_DIR"
+	{
+		echo "=== RD08 6.18 Diag Snapshot ($phase) ==="
+		uname -a 2>/dev/null || true
+		uptime 2>/dev/null || true
+		echo "--- mount & df ---"
+		mount 2>/dev/null || true
+		df -h 2>/dev/null || true
+		echo "--- ip link & addr & route ---"
+		ip link 2>/dev/null || true
+		ip -4 addr 2>/dev/null || true
+		ip route 2>/dev/null || true
+		echo "--- BTF ---"
+		ls -la /sys/kernel/btf/vmlinux 2>&1 || true
+		echo "--- ps ---"
+		(ps w 2>/dev/null || ps 2>/dev/null || true) | head -n 60
+		echo "--- nftables (head 40) ---"
+		nft list ruleset 2>&1 | head -n 40 || true
+		echo "--- logread (tail 80) ---"
+		logread 2>/dev/null | tail -n 80 || true
+		echo "--- dmesg (tail 120) ---"
+		dmesg 2>/dev/null | tail -n 120 || true
+	} | head -c 40960 > "$DIAG_LOG" 2>/dev/null || true
+	sync
 }
 
 start() {
 	(
-		# Wait until br-lan has 192.168.31.1 and dropbear is listening before confirming health
+		sleep 5
+		write_diag_snapshot "boot-early"
+
 		local tries=0
-		while [ "$tries" -lt 45 ]; do
-			if ip -4 addr show dev br-lan 2>/dev/null | grep -q '192.168.31.1/' && \
-			   pidof dropbear >/dev/null 2>&1; then
+		while [ "$tries" -lt 60 ]; do
+			if net_and_ssh_ready; then
 				break
 			fi
 			tries=$((tries + 1))
 			sleep 1
 		done
 
+		if ! net_and_ssh_ready; then
+			write_diag_snapshot "netfail-timeout-60s"
+			if [ -f "$TRIAL_FLAG" ]; then
+				logger -t rd08-healthcheck "Network/dropbear down after 60s; auto-rolling back to stock MiWiFi"
+				sync
+				exec reboot
+			fi
+			return 0
+		fi
+
 		# Hold stability window before declaring kexec trial successful
 		sleep 25
-		if ip -4 addr show dev br-lan 2>/dev/null | grep -q '192.168.31.1/' && \
-		   pidof dropbear >/dev/null 2>&1; then
+		if net_and_ssh_ready; then
 			set_led_white_ready
+			write_diag_snapshot "healthy"
 			if [ -f "$TRIAL_FLAG" ]; then
 				rm -f "$TRIAL_FLAG"
 				sync
 				logger -t rd08-healthcheck "OpenWrt 6.18 healthy; cleared kexec_trial latch"
+			fi
+		else
+			write_diag_snapshot "unstable-after-25s"
+			if [ -f "$TRIAL_FLAG" ]; then
+				logger -t rd08-healthcheck "Became unstable during 25s hold; auto-rolling back to stock MiWiFi"
+				sync
+				exec reboot
 			fi
 		fi
 	) &

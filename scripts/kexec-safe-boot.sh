@@ -8,6 +8,7 @@ STATE_DIR="${STATE_DIR:-/data/other_vol/openwrt/state}"
 TRIAL_FLAG="$STATE_DIR/kexec_trial"
 AUTO_ENABLED_FLAG="$STATE_DIR/auto_boot_enabled"
 AUTO_DISABLED_FLAG="$STATE_DIR/auto_boot_disabled"
+LAST_BOOT_LOG="$STATE_DIR/last_boot.log"
 WDT_SEC="${WDT_SEC:-90}"
 GRACE_SEC="${GRACE_SEC:-20}"
 GPIO_DEBUG_FILE="${GPIO_DEBUG_FILE:-/sys/kernel/debug/gpio}"
@@ -19,9 +20,15 @@ INITRD_FILE="$BOOT_DIR/initrd.cpio.zst"
 CMDLINE_DEFAULT="console=ttyMSM0,115200n8 earlycon loglevel=7 cma=0 rd08_isolated=1"
 
 QUIESCED=0
+SKIP_RMMOD=0
+EXTRA_LOAD_ARGS=""
 
 log() {
-	echo "[rd08-kexec] $*"
+	local msg="[rd08-kexec] $*"
+	echo "$msg"
+	if [ -d "$STATE_DIR" ]; then
+		echo "$msg" >> "$LAST_BOOT_LOG" 2>/dev/null || true
+	fi
 }
 
 led_orange_slow_blink() {
@@ -115,6 +122,16 @@ cmd_test_abi() {
 	log "ABI smoke test succeeded."
 }
 
+cmd_test_persist() {
+	local dumper="$BOOT_DIR/ramoops-dump"
+	local ts
+	[ -x "$dumper" ] || { echo "ERROR: missing $dumper" >&2; exit 1; }
+	ts="$(date +%s)"
+	"$dumper" --write-canary "$ts"
+	"$dumper" --dump-trace
+	log "Wrote canary ts=$ts to 0x7e100000. Run 'dump-log' after reboot to verify DRAM persistence."
+}
+
 prepare_kernel_image() {
 	if [ -f "$BOOT_DIR/Image" ]; then
 		KERNEL_RAW="$BOOT_DIR/Image"
@@ -140,6 +157,35 @@ cmd_dry_run() {
 	[ "$KERNEL_RAW" = "/tmp/rd08-Image" ] && rm -f "$KERNEL_RAW"
 }
 
+cmd_kmod_dry_run() {
+	local loader="$BOOT_DIR/rd08-kexec-load"
+	local ko="$BOOT_DIR/rd08_kexec.ko"
+	local loaded_here=0
+
+	[ -x "$loader" ] || { echo "ERROR: missing $loader" >&2; exit 1; }
+	[ -f "$ko" ] || { echo "ERROR: missing $ko" >&2; exit 1; }
+	prepare_kernel_image
+
+	if ! lsmod | grep -q '^rd08_kexec '; then
+		insmod "$ko"
+		loaded_here=1
+	fi
+
+	if [ -f "$INITRD_FILE" ]; then
+		"$loader" --kernel "$KERNEL_RAW" --dtb "$DTB_FILE" \
+			--initrd "$INITRD_FILE" --cmdline "$CMDLINE_DEFAULT" --kmod-dry-run
+	else
+		"$loader" --kernel "$KERNEL_RAW" --dtb "$DTB_FILE" \
+			--cmdline "$CMDLINE_DEFAULT" --kmod-dry-run
+	fi
+
+	dmesg | grep 'rd08_kexec' | tail -n 10 || true
+	if [ "$loaded_here" = "1" ]; then
+		rmmod rd08_kexec 2>/dev/null || true
+	fi
+	[ "$KERNEL_RAW" = "/tmp/rd08-Image" ] && rm -f "$KERNEL_RAW"
+}
+
 quiesce_stock_services() {
 	log "Quiescing stock proxy, wifi, and NSS/PPE modules..."
 	[ -x /etc/init.d/mi-singbox ] && /etc/init.d/mi-singbox stop 2>/dev/null || true
@@ -152,6 +198,11 @@ quiesce_stock_services() {
 	for iface in br-lan br-miot eth0 eth1 wifi0 wifi1; do
 		ip link set "$iface" down 2>/dev/null || true
 	done
+
+	if [ "$SKIP_RMMOD" = "1" ]; then
+		log "Skipping NSS/Wi-Fi rmmod (--no-rmmod active)."
+		return 0
+	fi
 
 	# Best-effort reverse-dependency module unload so DMA/Q6 engines stop cleanly
 	for mod in \
@@ -171,6 +222,25 @@ cmd_boot_once() {
 	local loader="$BOOT_DIR/rd08-kexec-load"
 	local ko="$BOOT_DIR/rd08_kexec.ko"
 
+	SKIP_RMMOD=0
+	EXTRA_LOAD_ARGS=""
+	while [ "$#" -gt 0 ]; do
+		case "$1" in
+			--skip-dev-shutdown) EXTRA_LOAD_ARGS="$EXTRA_LOAD_ARGS --skip-dev-shutdown" ;;
+			--skip-syscore)      EXTRA_LOAD_ARGS="$EXTRA_LOAD_ARGS --skip-syscore" ;;
+			--no-rmmod)          SKIP_RMMOD=1 ;;
+			*)
+				echo "Unknown boot-once flag: $1" >&2
+				return 2
+				;;
+		esac
+		shift
+	done
+
+	if [ -d "$STATE_DIR" ] || mkdir -p "$STATE_DIR" 2>/dev/null; then
+		echo "=== Stage-1 kexec attempt at $(date 2>/dev/null || date +%s) ===" > "$LAST_BOOT_LOG" 2>/dev/null || true
+	fi
+
 	# Phase 1: Non-destructive preflight checks BEFORE touching stock network/services
 	[ -x "$loader" ] || { echo "ERROR: missing executable $loader" >&2; return 1; }
 	[ -f "$ko" ] || { echo "ERROR: missing $ko" >&2; return 1; }
@@ -189,6 +259,11 @@ cmd_boot_once() {
 	fi
 	[ -c /dev/rd08_kexec ] || { echo "ERROR: /dev/rd08_kexec missing after insmod" >&2; return 1; }
 
+	# Ensure trial latch is set so 6.18 60s netfail watchdog triggers clean rollback
+	if [ ! -f "$TRIAL_FLAG" ] && [ -d "$STATE_DIR" ]; then
+		echo "manual-trial $(date +%s)" > "$TRIAL_FLAG"
+	fi
+
 	# Phase 2: Preflight passed; arm hardware watchdog + EXIT reboot trap before quiesce
 	QUIESCED=1
 	trap on_exit_check EXIT
@@ -196,15 +271,18 @@ cmd_boot_once() {
 	led_orange_fast_blink
 	quiesce_stock_services
 
-	log "Executing kexec (watchdog rollback=${WDT_SEC}s)..."
+	log "Executing kexec (watchdog rollback=${WDT_SEC}s, opts='${EXTRA_LOAD_ARGS:-none}')..."
 	sync
 	if [ -f "$INITRD_FILE" ]; then
+		# shellcheck disable=SC2086
 		"$loader" --kernel "$KERNEL_RAW" --dtb "$DTB_FILE" \
 			--initrd "$INITRD_FILE" --cmdline "$CMDLINE_DEFAULT" \
-			--wdt-sec "$WDT_SEC" --exec || return 1
+			--wdt-sec "$WDT_SEC" $EXTRA_LOAD_ARGS --exec || return 1
 	else
+		# shellcheck disable=SC2086
 		"$loader" --kernel "$KERNEL_RAW" --dtb "$DTB_FILE" \
-			--cmdline "$CMDLINE_DEFAULT" --wdt-sec "$WDT_SEC" --exec || return 1
+			--cmdline "$CMDLINE_DEFAULT" --wdt-sec "$WDT_SEC" \
+			$EXTRA_LOAD_ARGS --exec || return 1
 	fi
 
 	# Should never return after RD08_KEXEC_IOC_EXEC
@@ -281,8 +359,50 @@ cmd_disable_auto() {
 
 cmd_dump_log() {
 	local dumper="$BOOT_DIR/ramoops-dump"
-	[ -x "$dumper" ] || { echo "ERROR: missing $dumper"; exit 1; }
-	"$dumper"
+	echo "================================================================"
+	echo "1. KEXEC FLIGHT RECORDER (0x7e100000)"
+	echo "================================================================"
+	if [ -x "$dumper" ]; then
+		"$dumper" --dump-trace || true
+	else
+		echo "(missing $dumper)"
+	fi
+
+	echo ""
+	echo "================================================================"
+	echo "2. STAGE-1 LAST BOOT LOG ($LAST_BOOT_LOG)"
+	echo "================================================================"
+	if [ -f "$LAST_BOOT_LOG" ]; then
+		cat "$LAST_BOOT_LOG"
+	else
+		echo "(none)"
+	fi
+
+	echo ""
+	echo "================================================================"
+	echo "3. LINUX 6.18 RAMOOPS / PANIC / CONSOLE LOG (0x7e000000)"
+	echo "================================================================"
+	if [ -x "$dumper" ]; then
+		"$dumper" || true
+	else
+		echo "(missing $dumper)"
+	fi
+
+	echo ""
+	echo "================================================================"
+	echo "4. LINUX 6.18 PREINIT & USERSPACE DIAG SNAPSHOTS ($STATE_DIR)"
+	echo "================================================================"
+	if [ -f "$STATE_DIR/last_618_preinit.log" ]; then
+		cat "$STATE_DIR/last_618_preinit.log"
+	else
+		echo "(no last_618_preinit.log yet)"
+	fi
+	if [ -f "$STATE_DIR/last_618_diag.log" ]; then
+		echo ""
+		cat "$STATE_DIR/last_618_diag.log"
+	else
+		echo "(no last_618_diag.log yet)"
+	fi
 }
 
 cmd_clear_trial() {
@@ -291,18 +411,23 @@ cmd_clear_trial() {
 	log "Cleared $TRIAL_FLAG"
 }
 
-case "${1:-}" in
+subcmd="${1:-}"
+[ "$#" -gt 0 ] && shift
+
+case "$subcmd" in
 	status)       cmd_status ;;
 	test-abi)     cmd_test_abi ;;
+	test-persist) cmd_test_persist ;;
+	kmod-dry-run) cmd_kmod_dry_run ;;
 	dry-run)      cmd_dry_run ;;
-	boot-once)    cmd_boot_once ;;
+	boot-once)    cmd_boot_once "$@" ;;
 	auto-boot)    cmd_auto_boot ;;
 	enable-auto)  cmd_enable_auto ;;
 	disable-auto) cmd_disable_auto ;;
 	dump-log)     cmd_dump_log ;;
 	clear-trial)  cmd_clear_trial ;;
 	*)
-		echo "Usage: $0 {status|test-abi|dry-run|boot-once|auto-boot|enable-auto|disable-auto|dump-log|clear-trial}"
+		echo "Usage: $0 {status|test-abi|test-persist|kmod-dry-run|dry-run|boot-once|auto-boot|enable-auto|disable-auto|dump-log|clear-trial}"
 		exit 2
 		;;
 esac

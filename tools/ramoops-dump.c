@@ -2,6 +2,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <inttypes.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -16,6 +17,50 @@ struct persistent_ram_buffer_hdr {
 	uint32_t start;
 	uint32_t size;
 };
+
+static const char *stage_name(uint32_t stage)
+{
+	switch (stage) {
+	case RD08_STAGE_CANARY:        return "CANARY (warm-reboot persistence check)";
+	case RD08_STAGE_EXEC_ENTER:    return "EXEC_ENTER (entered handle_exec)";
+	case RD08_STAGE_DEV_SHUTDOWN:  return "DEV_SHUTDOWN (inside device_shutdown)";
+	case RD08_STAGE_SYSCORE:       return "SYSCORE (inside syscore_shutdown)";
+	case RD08_STAGE_GIC_DOWN:      return "GIC_DOWN (IRQ masked / gic_cpu_if_down)";
+	case RD08_STAGE_BRANCH_TRAMP:  return "BRANCH_TRAMP (about to branch to tramp_pa)";
+	case RD08_STAGE_TRAMP_MMU_OFF: return "TRAMP_MMU_OFF (MMU & caches disabled)";
+	case RD08_STAGE_TRAMP_COPIED:  return "TRAMP_COPIED (segments copied & flushed)";
+	case RD08_STAGE_TRAMP_JUMPING: return "TRAMP_JUMPING (branching to new Linux Image)";
+	default:                       return "UNKNOWN";
+	}
+}
+
+static const char *stage_hint(const struct rd08_kexec_trace *tr)
+{
+	switch (tr->stage) {
+	case RD08_STAGE_CANARY:
+		return "Canary present: DRAM at 0x7e100000 preserved cleanly.";
+	case RD08_STAGE_EXEC_ENTER:
+		return "Hung right after entering handle_exec (check WDT ioremap).";
+	case RD08_STAGE_DEV_SHUTDOWN:
+		return "Hung inside stock device_shutdown(); retry with --skip-dev-shutdown (or --no-rmmod).";
+	case RD08_STAGE_SYSCORE:
+		return "Hung inside stock syscore_shutdown(); retry with --skip-syscore.";
+	case RD08_STAGE_GIC_DOWN:
+		return "Hung in gic_cpu_if_down() or dcache flush / idmap install.";
+	case RD08_STAGE_BRANCH_TRAMP:
+		return "Failed right on branching to tramp_pa or disabling SCTLR.M (check TTBR0 idmap / WXN).";
+	case RD08_STAGE_TRAMP_MMU_OFF:
+		return "Entered MMU-off trampoline, faulted mid-copy (check copy_table PAs / overlap).";
+	case RD08_STAGE_TRAMP_COPIED:
+		return "Copy loop finished, stopped before final trace flush.";
+	case RD08_STAGE_TRAMP_JUMPING:
+		if (tr->kernel_magic == 0x644d5241U && tr->dtb_magic == 0xedfe0dd0U)
+			return "Trampoline verified Image ('ARMd') + DTB (0xd00dfeed) and entered Linux 6.18; check ramoops or preinit/diag logs.";
+		return "Trampoline reached jump point but kernel_magic/dtb_magic mismatch! Check staged Image/DTB alignment.";
+	default:
+		return "Unrecognized flight recorder stage.";
+	}
+}
 
 static int dump_ramoops_buffer(const uint8_t *buf, size_t total_size, FILE *out)
 {
@@ -53,28 +98,132 @@ static int dump_ramoops_buffer(const uint8_t *buf, size_t total_size, FILE *out)
 	return found;
 }
 
+static int print_trace_struct(const struct rd08_kexec_trace *tr, uint64_t addr)
+{
+	if (tr->magic != RD08_TRACE_MAGIC) {
+		printf("No flight recorder signature at 0x%llx (saw magic=0x%08x, expected 0x%08x)\n",
+		       (unsigned long long)addr, tr->magic, RD08_TRACE_MAGIC);
+		return 3;
+	}
+	printf("=== RD08 KEXEC FLIGHT RECORDER @ 0x%llx ===\n", (unsigned long long)addr);
+	printf("  magic        : 0x%08x (RD8T)\n", tr->magic);
+	printf("  stage        : %u -> %s\n", tr->stage, stage_name(tr->stage));
+	printf("  nr_pages     : %u (EL=%u)\n", tr->nr_pages, tr->current_el);
+	printf("  entry_pa     : 0x%016llx\n", (unsigned long long)tr->entry_pa);
+	printf("  dtb_pa       : 0x%016llx\n", (unsigned long long)tr->dtb_pa);
+	printf("  tramp_pa     : 0x%016llx\n", (unsigned long long)tr->tramp_pa);
+	printf("  pgd_pa       : 0x%016llx\n", (unsigned long long)tr->pgd_pa);
+	printf("  sctlr_el1    : 0x%016llx\n", (unsigned long long)tr->sctlr_el1);
+	printf("  tcr_el1      : 0x%016llx\n", (unsigned long long)tr->tcr_el1);
+	printf("  bytes_copied : %llu (0x%llx)\n",
+	       (unsigned long long)tr->bytes_copied, (unsigned long long)tr->bytes_copied);
+	printf("  kernel_hdr0  : 0x%016llx\n", (unsigned long long)tr->kernel_hdr0);
+	printf("  kernel_magic : 0x%08x\n", tr->kernel_magic);
+	printf("  dtb_magic    : 0x%08x\n", tr->dtb_magic);
+	printf("  canary_ts    : %llu\n", (unsigned long long)tr->canary_ts);
+	printf("  hint         : %s\n", stage_hint(tr));
+	return 0;
+}
+
+static int write_canary(const char *mem_path, int is_file, uint64_t phys_addr, uint64_t ts)
+{
+	struct rd08_kexec_trace tr;
+	int fd;
+
+	memset(&tr, 0, sizeof(tr));
+	tr.magic = RD08_TRACE_MAGIC;
+	tr.stage = RD08_STAGE_CANARY;
+	tr.canary_ts = ts;
+
+	if (is_file) {
+		fd = open(mem_path, O_RDWR | O_CREAT, 0644);
+		if (fd < 0) {
+			perror("open(--file)");
+			return 1;
+		}
+		if (pwrite(fd, &tr, sizeof(tr), 0) != (ssize_t)sizeof(tr)) {
+			perror("pwrite(--file)");
+			close(fd);
+			return 1;
+		}
+		fsync(fd);
+		close(fd);
+	} else {
+		void *m;
+		fd = open(mem_path, O_RDWR | O_SYNC);
+		if (fd < 0) {
+			perror("open(/dev/mem O_RDWR)");
+			return 1;
+		}
+		m = mmap(NULL, RD08_TRACE_SIZE, PROT_READ | PROT_WRITE, MAP_SHARED, fd, (off_t)phys_addr);
+		if (m == MAP_FAILED) {
+			perror("mmap(/dev/mem PROT_WRITE)");
+			close(fd);
+			return 1;
+		}
+		memcpy(m, &tr, sizeof(tr));
+		msync(m, sizeof(tr), MS_SYNC);
+		munmap(m, RD08_TRACE_SIZE);
+		close(fd);
+	}
+
+	printf("Wrote kexec canary ts=%llu (RD8T) to %s @ 0x%llx\n",
+	       (unsigned long long)ts, mem_path, (unsigned long long)phys_addr);
+	return 0;
+}
+
 int main(int argc, char **argv)
 {
 	uint64_t phys_addr = RD08_RAMOOPS_ADDR;
 	size_t size = RD08_RAMOOPS_SIZE;
+	int addr_set = 0, size_set = 0;
 	const char *mem_path = "/dev/mem";
 	const char *raw_out = NULL;
-	int is_file = 0;
+	int is_file = 0, do_dump_trace = 0, do_write_canary = 0;
+	uint64_t canary_ts = 0;
 	int i, fd, found = 0;
 	const uint8_t *mem_buf = NULL;
 	uint8_t *heap_buf = NULL;
 
 	for (i = 1; i < argc; i++) {
-		if (strcmp(argv[i], "--addr") == 0 && i + 1 < argc) phys_addr = strtoull(argv[++i], NULL, 0);
-		else if (strcmp(argv[i], "--size") == 0 && i + 1 < argc) size = (size_t)strtoull(argv[++i], NULL, 0);
-		else if (strcmp(argv[i], "--mem") == 0 && i + 1 < argc) mem_path = argv[++i];
-		else if (strcmp(argv[i], "--file") == 0 && i + 1 < argc) { mem_path = argv[++i]; is_file = 1; }
-		else if (strcmp(argv[i], "--raw") == 0 && i + 1 < argc) raw_out = argv[++i];
-		else {
-			fprintf(stderr, "Usage: %s [--addr 0x%llx] [--size 0x%llx] [--mem /dev/mem | --file dump.bin] [--raw out.bin]\n",
-			        argv[0], (unsigned long long)RD08_RAMOOPS_ADDR, (unsigned long long)RD08_RAMOOPS_SIZE);
+		if (strcmp(argv[i], "--addr") == 0 && i + 1 < argc) {
+			phys_addr = strtoull(argv[++i], NULL, 0);
+			addr_set = 1;
+		} else if (strcmp(argv[i], "--size") == 0 && i + 1 < argc) {
+			size = (size_t)strtoull(argv[++i], NULL, 0);
+			size_set = 1;
+		} else if (strcmp(argv[i], "--mem") == 0 && i + 1 < argc) {
+			mem_path = argv[++i];
+		} else if (strcmp(argv[i], "--file") == 0 && i + 1 < argc) {
+			mem_path = argv[++i];
+			is_file = 1;
+		} else if (strcmp(argv[i], "--raw") == 0 && i + 1 < argc) {
+			raw_out = argv[++i];
+		} else if (strcmp(argv[i], "--dump-trace") == 0) {
+			do_dump_trace = 1;
+		} else if (strcmp(argv[i], "--write-canary") == 0 && i + 1 < argc) {
+			do_write_canary = 1;
+			canary_ts = strtoull(argv[++i], NULL, 0);
+		} else {
+			fprintf(stderr,
+				"Usage: %s [--addr 0x%llx] [--size 0x%llx] [--mem /dev/mem | --file dump.bin]\n"
+				"          [--raw out.bin] [--dump-trace] [--write-canary <u64>]\n",
+				argv[0], (unsigned long long)RD08_RAMOOPS_ADDR, (unsigned long long)RD08_RAMOOPS_SIZE);
 			return 2;
 		}
+	}
+
+	if (do_write_canary) {
+		if (!addr_set)
+			phys_addr = RD08_TRACE_PHYS_ADDR;
+		return write_canary(mem_path, is_file, phys_addr, canary_ts);
+	}
+
+	if (do_dump_trace) {
+		if (!addr_set)
+			phys_addr = RD08_TRACE_PHYS_ADDR;
+		if (!size_set)
+			size = RD08_TRACE_SIZE;
 	}
 
 	fd = open(mem_path, O_RDONLY);
@@ -84,7 +233,7 @@ int main(int argc, char **argv)
 	}
 
 	if (is_file) {
-		heap_buf = malloc(size);
+		heap_buf = calloc(1, size);
 		if (!heap_buf) {
 			close(fd);
 			return 1;
@@ -116,6 +265,22 @@ int main(int argc, char **argv)
 			fwrite(mem_buf, 1, size, rf);
 			fclose(rf);
 		}
+	}
+
+	if (do_dump_trace) {
+		struct rd08_kexec_trace tr;
+		int rc;
+		if (size < sizeof(tr)) {
+			fprintf(stderr, "ERROR: trace buffer too small (%zu < %zu)\n", size, sizeof(tr));
+			rc = 1;
+		} else {
+			memcpy(&tr, mem_buf, sizeof(tr));
+			rc = print_trace_struct(&tr, phys_addr);
+		}
+		if (heap_buf) free(heap_buf);
+		else munmap((void *)(uintptr_t)mem_buf, size);
+		close(fd);
+		return rc;
 	}
 
 	found = dump_ramoops_buffer(mem_buf, size, stdout);
