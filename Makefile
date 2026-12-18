@@ -46,7 +46,9 @@ test: all $(TEST_BIN_DIR)/test_fdt_patch $(TEST_BIN_DIR)/host-ramoops-dump $(TES
 	python3 $(REPO_ROOT)/tests/test_kexec_dryrun.py $(TEST_BIN_DIR)/host-rd08-kexec-load
 	@echo "==> 6. Running kexec-safe-boot.sh rollback & escape state-machine tests..."
 	python3 $(REPO_ROOT)/tests/test_safe_boot.py $(REPO_ROOT)/scripts/kexec-safe-boot.sh
-	@echo "==> 7. Checking POSIX / Bash shell syntax..."
+	@echo "==> 7. Running host/rd08-bringup.py offline CLI & bundle tests..."
+	python3 $(REPO_ROOT)/tests/test_bringup_cli.py $(REPO_ROOT)/host/rd08-bringup.py
+	@echo "==> 8. Checking POSIX / Bash shell syntax..."
 	sh -n $(REPO_ROOT)/scripts/kexec-safe-boot.sh
 	sh -n $(REPO_ROOT)/openwrt/files/lib/preinit/75_rd08_isolated_overlay
 	sh -n $(REPO_ROOT)/openwrt/files/etc/init.d/rd08-healthcheck

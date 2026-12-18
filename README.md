@@ -38,6 +38,7 @@ rd08-kexec-openwrt/
 │       ├── apply-rd08-port.sh          # 将 RD08 移植打入 VIKINGYFY/immortalwrt (owrt 分支)
 │       └── build-local.sh              # 完整主机本地构建 OpenWrt 6.18 bundle
 ├── .github/workflows/build-rd08-6.18.yml # GitHub Actions 一键产出 rd08-openwrt-6.18-bundle.tar.gz
+├── host/rd08-bringup.py                # 宿主机一键拉包 / 安全 staging / 预检 / 启动与取证工具
 └── tests/                              # 本地主机单测与 .ko ELF64 ABI 校验脚本
 ```
 
@@ -69,3 +70,19 @@ make test
   * **6.18 成功清锁后误操作断网/死循环**：**两次断电即可必回原厂**（拔电 -> 通电等待橙灯慢闪约 20 秒窗口 -> 再拔电 -> 通电后因 `kexec_trial` 已落盘且未清除，直接触发回退锁死原厂）；或在橙灯慢闪的 20 秒窗口内 **按住机身物理 `Mesh` 键（GPIO 16，不影响任何原厂配置）** 立即中止当次引导并锁定原厂。
 
 详细硬件内存地图、隔离架构与安全回退机制见 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)。
+
+## 宿主机上机编排工具（准备就绪后使用）
+
+```bash
+# 1. 下载最新 CI 构建产物到 build/bundle/
+./host/rd08-bringup.py fetch
+
+# 2. 安全推送 7 个文件到路由器 /data/other/openwrt-boot/（零触碰引导区与原厂配置）
+./host/rd08-bringup.py --password <ssh_pw> stage
+
+# 3. 零断网执行全部只读预检 (status / test-abi / dry-run / test-persist / kmod-dry-run)
+./host/rd08-bringup.py --password <ssh_pw> preflight
+
+# 4. 单次跳转试飞 6.18 并自动轮询验收（若回退 5.4 则自动拉回 4 层排障日志）
+./host/rd08-bringup.py --password <ssh_pw> boot-once
+```

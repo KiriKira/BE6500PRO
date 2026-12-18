@@ -1,0 +1,735 @@
+#!/usr/bin/env python3
+"""Host-side staged kexec bring-up orchestrator for Xiaomi BE6500 Pro (RD08).
+
+Provides zero-dependency pure-Python SSHv2 transport (using `cryptography` when
+available, with automatic re-exec into `/opt/hermes/.venv/bin/python3` if needed)
+and strict separation between offline fetch, non-destructive staging, preflight
+checks, detached single kexec boot with automatic polling/post-mortem capture,
+and Linux 6.18 verification.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import hmac
+import os
+import pathlib
+import shlex
+import shutil
+import socket
+import struct
+import subprocess
+import sys
+import tarfile
+import time
+from typing import Dict, List, Optional, Tuple
+
+DEFAULT_HOST = "192.168.31.1"
+DEFAULT_PORT = 22
+DEFAULT_USER = "root"
+DEFAULT_REPO = "KiriKira/BE6500PRO"
+DEFAULT_ARTIFACT = "rd08-openwrt-6.18-bundle"
+REMOTE_BOOT_DIR = "/data/other/openwrt-boot"
+
+REQUIRED_BUNDLE_FILES = [
+    "abi_test.ko",
+    "rd08_kexec.ko",
+    "rd08-kexec-load",
+    "ramoops-dump",
+    "kexec-safe-boot.sh",
+    "Image.gz",
+    "rd08.dtb",
+]
+EXECUTABLE_BUNDLE_FILES = {"rd08-kexec-load", "ramoops-dump", "kexec-safe-boot.sh"}
+
+
+def sha256_file(path: pathlib.Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        while True:
+            blk = f.read(1024 * 1024)
+            if not blk:
+                break
+            h.update(blk)
+    return h.hexdigest()
+
+
+def ensure_cryptography_or_reexec() -> None:
+    try:
+        import cryptography  # noqa: F401
+        return
+    except ImportError:
+        venv_py = pathlib.Path("/opt/hermes/.venv/bin/python3")
+        if venv_py.is_file() and pathlib.Path(sys.executable).resolve() != venv_py.resolve():
+            os.execv(str(venv_py), [str(venv_py)] + sys.argv)
+        raise SystemExit(
+            "ERROR: Python `cryptography` package not found. Install it or run with --use-system-ssh."
+        )
+
+
+def find_gh_cmd() -> Tuple[str, Dict[str, str]]:
+    env = os.environ.copy()
+    if pathlib.Path("/opt/data/bin/gh").is_file():
+        gh_bin = "/opt/data/bin/gh"
+        if pathlib.Path("/opt/data/home/.config/gh").is_dir():
+            env.setdefault("GH_CONFIG_DIR", "/opt/data/home/.config/gh")
+    else:
+        found = shutil.which("gh")
+        if not found:
+            raise SystemExit("ERROR: `gh` CLI not found in /opt/data/bin/gh or PATH")
+        gh_bin = found
+    env.setdefault("XDG_CACHE_HOME", "/tmp")
+    return gh_bin, env
+
+
+def validate_bundle_dir(bundle_dir: pathlib.Path) -> Dict[str, Tuple[int, str]]:
+    if not bundle_dir.is_dir():
+        raise ValueError(f"Bundle directory does not exist: {bundle_dir}")
+    # Handle tarball extracted with top-level openwrt-boot/ subdirectory
+    if (bundle_dir / "openwrt-boot").is_dir() and not (bundle_dir / "Image.gz").is_file():
+        bundle_dir = bundle_dir / "openwrt-boot"
+    manifest: Dict[str, Tuple[int, str]] = {}
+    missing: List[str] = []
+    empty: List[str] = []
+    for name in REQUIRED_BUNDLE_FILES:
+        p = bundle_dir / name
+        if not p.is_file():
+            missing.append(name)
+            continue
+        sz = p.stat().st_size
+        if sz <= 0:
+            empty.append(name)
+            continue
+        manifest[name] = (sz, sha256_file(p))
+    if missing:
+        raise ValueError(f"Bundle {bundle_dir} missing required files: {', '.join(missing)}")
+    if empty:
+        raise ValueError(f"Bundle {bundle_dir} has zero-byte files: {', '.join(empty)}")
+    return manifest
+
+
+def resolve_bundle_source(src: pathlib.Path, work_tmp: pathlib.Path) -> pathlib.Path:
+    if src.is_file() and (src.name.endswith(".tar.gz") or src.name.endswith(".tgz")):
+        ext_dir = work_tmp / "extracted"
+        ext_dir.mkdir(parents=True, exist_ok=True)
+        with tarfile.open(src, "r:gz") as tf:
+            tf.extractall(ext_dir)
+        src = ext_dir
+    if (src / "openwrt-boot").is_dir() and not (src / "Image.gz").is_file():
+        return src / "openwrt-boot"
+    return src
+
+
+class PureSSHv2Client:
+    """Minimal RFC 4253/4252/4254 SSHv2 client with channel window flow control."""
+
+    def __init__(self, host: str, port: int, user: str, password: str, timeout: float = 15.0) -> None:
+        self.host = host
+        self.port = port
+        self.user = user
+        self.password = password
+        self.timeout = timeout
+        self.sock: Optional[socket.socket] = None
+        self.in_seq = 0
+        self.out_seq = 0
+        self.enc = None
+        self.dec = None
+        self.mac_in: Optional[bytes] = None
+        self.mac_out: Optional[bytes] = None
+        self.next_chan_id = 0
+
+    def __enter__(self) -> "PureSSHv2Client":
+        self.connect()
+        return self
+
+    def __exit__(self, *args: object) -> None:
+        self.close()
+
+    @staticmethod
+    def _pack_str(b: bytes) -> bytes:
+        return struct.pack(">I", len(b)) + b
+
+    def _recvn(self, n: int) -> bytes:
+        assert self.sock is not None
+        out = bytearray()
+        while len(out) < n:
+            chunk = self.sock.recv(n - len(out))
+            if not chunk:
+                raise EOFError("SSH socket closed unexpectedly")
+            out.extend(chunk)
+        return bytes(out)
+
+    def _send_pkt(self, payload: bytes) -> None:
+        assert self.sock is not None
+        bs = 16 if self.enc else 8
+        pad = bs - ((len(payload) + 5) % bs)
+        if pad < 4:
+            pad += bs
+        raw = struct.pack(">IB", len(payload) + pad + 1, pad) + payload + os.urandom(pad)
+        mac = (
+            hmac.new(self.mac_out, struct.pack(">I", self.out_seq) + raw, hashlib.sha256).digest()
+            if self.mac_out is not None
+            else b""
+        )
+        ct = self.enc.update(raw) if self.enc is not None else raw
+        self.sock.sendall(ct + mac)
+        self.out_seq += 1
+
+    def _recv_pkt(self) -> bytes:
+        bs = 16 if self.dec else 8
+        first = self._recvn(bs)
+        if self.dec is not None:
+            first = self.dec.update(first)
+        plen = struct.unpack(">I", first[:4])[0]
+        rest = self._recvn(plen + 4 - bs)
+        if self.dec is not None:
+            rest = self.dec.update(rest)
+        raw = first + rest
+        if self.mac_in is not None:
+            mac = self._recvn(32)
+            expected = hmac.new(self.mac_in, struct.pack(">I", self.in_seq) + raw, hashlib.sha256).digest()
+            if not hmac.compare_digest(mac, expected):
+                raise RuntimeError("SSH MAC verification failed")
+        self.in_seq += 1
+        pad = raw[4]
+        return raw[5 : 4 + plen - pad]
+
+    def connect(self) -> None:
+        ensure_cryptography_or_reexec()
+        from cryptography.hazmat.primitives import serialization
+        from cryptography.hazmat.primitives.asymmetric import x25519
+        from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+
+        self.sock = socket.create_connection((self.host, self.port), timeout=self.timeout)
+        self.sock.settimeout(self.timeout)
+
+        def rline() -> bytes:
+            buf = b""
+            while not buf.endswith(b"\n"):
+                buf += self._recvn(1)
+            return buf.rstrip(b"\r\n")
+
+        cv = b"SSH-2.0-RD08Bringup"
+        self.sock.sendall(cv + b"\r\n")
+        sv = rline()
+        while not sv.startswith(b"SSH-"):
+            sv = rline()
+
+        cki = (
+            b"\x14"
+            + os.urandom(16)
+            + self._pack_str(b"curve25519-sha256@libssh.org,curve25519-sha256")
+            + self._pack_str(b"ssh-ed25519,rsa-sha2-256,ssh-rsa")
+            + self._pack_str(b"aes128-ctr")
+            + self._pack_str(b"aes128-ctr")
+            + self._pack_str(b"hmac-sha2-256")
+            + self._pack_str(b"hmac-sha2-256")
+            + self._pack_str(b"none")
+            + self._pack_str(b"none")
+            + self._pack_str(b"")
+            + self._pack_str(b"")
+            + b"\x00"
+            + struct.pack(">I", 0)
+        )
+        self._send_pkt(cki)
+        ski = self._recv_pkt()
+        while ski[0] != 20:
+            ski = self._recv_pkt()
+
+        priv = x25519.X25519PrivateKey.generate()
+        pub = priv.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)
+        self._send_pkt(b"\x1e" + self._pack_str(pub))
+        rep = self._recv_pkt()
+        while rep[0] != 31:
+            rep = self._recv_pkt()
+
+        pos = 1
+        ksl = struct.unpack(">I", rep[pos : pos + 4])[0]
+        pos += 4
+        ks = rep[pos : pos + ksl]
+        pos += ksl
+        qsl = struct.unpack(">I", rep[pos : pos + 4])[0]
+        pos += 4
+        qs = rep[pos : pos + qsl]
+
+        shared = priv.exchange(x25519.X25519PublicKey.from_public_bytes(qs))
+        k_mp = shared.lstrip(b"\x00")
+        if k_mp[0] & 0x80:
+            k_mp = b"\x00" + k_mp
+        k_mp = self._pack_str(k_mp)
+        h = hashlib.sha256(
+            self._pack_str(cv)
+            + self._pack_str(sv)
+            + self._pack_str(cki)
+            + self._pack_str(ski)
+            + self._pack_str(ks)
+            + self._pack_str(pub)
+            + self._pack_str(qs)
+            + k_mp
+        ).digest()
+
+        self._send_pkt(b"\x15")
+        while self._recv_pkt()[0] != 21:
+            pass
+
+        def dk(ch: bytes, n: int) -> bytes:
+            d = hashlib.sha256(k_mp + h + ch + h).digest()
+            while len(d) < n:
+                d += hashlib.sha256(k_mp + h + d).digest()
+            return d[:n]
+
+        self.enc = Cipher(algorithms.AES(dk(b"C", 16)), modes.CTR(dk(b"A", 16))).encryptor()
+        self.dec = Cipher(algorithms.AES(dk(b"D", 16)), modes.CTR(dk(b"B", 16))).decryptor()
+        self.mac_out = dk(b"E", 32)
+        self.mac_in = dk(b"F", 32)
+
+        self._send_pkt(b"\x05" + self._pack_str(b"ssh-userauth"))
+        while self._recv_pkt()[0] != 6:
+            pass
+
+        self._send_pkt(
+            b"\x32"
+            + self._pack_str(self.user.encode())
+            + self._pack_str(b"ssh-connection")
+            + self._pack_str(b"password")
+            + b"\x00"
+            + self._pack_str(self.password.encode())
+        )
+        while True:
+            p = self._recv_pkt()
+            if p[0] == 52:
+                break
+            if p[0] == 51:
+                raise RuntimeError("SSH password authentication failed")
+
+    def close(self) -> None:
+        if self.sock is not None:
+            try:
+                self.sock.close()
+            finally:
+                self.sock = None
+
+    def exec_cmd(self, cmd: str, stdin_bytes: Optional[bytes] = None, timeout: float = 120.0) -> Tuple[int, str, str]:
+        assert self.sock is not None
+        self.sock.settimeout(timeout)
+        local_id = self.next_chan_id
+        self.next_chan_id += 1
+        local_init_win = 2 * 1024 * 1024
+
+        self._send_pkt(
+            b"\x5a"
+            + self._pack_str(b"session")
+            + struct.pack(">III", local_id, local_init_win, 32768)
+        )
+
+        peer_chan = -1
+        peer_win = 0
+        peer_maxpkt = 16384
+        while True:
+            p = self._recv_pkt()
+            if p[0] == 91:
+                peer_chan, peer_win, peer_maxpkt = struct.unpack(">III", p[5:17])
+                break
+            if p[0] == 92:
+                raise RuntimeError("SSH channel open failed")
+
+        self._send_pkt(
+            b"\x62"
+            + struct.pack(">I", peer_chan)
+            + self._pack_str(b"exec")
+            + b"\x01"
+            + self._pack_str(cmd.encode("utf-8"))
+        )
+
+        stdout_buf = bytearray()
+        stderr_buf = bytearray()
+        exit_code: Optional[int] = None
+        local_win_left = local_init_win
+        exec_accepted = False
+        stdin_off = 0
+        eof_sent = False
+        data_mv = memoryview(stdin_bytes) if stdin_bytes is not None else memoryview(b"")
+
+        def pump_stdin() -> None:
+            nonlocal stdin_off, peer_win, eof_sent
+            if stdin_bytes is None:
+                return
+            while stdin_off < len(data_mv) and peer_win > 0:
+                chunk_len = min(len(data_mv) - stdin_off, peer_win, peer_maxpkt, 16384)
+                chunk = bytes(data_mv[stdin_off : stdin_off + chunk_len])
+                self._send_pkt(b"\x5e" + struct.pack(">I", peer_chan) + self._pack_str(chunk))
+                stdin_off += chunk_len
+                peer_win -= chunk_len
+            if stdin_off >= len(data_mv) and not eof_sent:
+                self._send_pkt(b"\x60" + struct.pack(">I", peer_chan))
+                eof_sent = True
+
+        while True:
+            if exec_accepted:
+                pump_stdin()
+            p = self._recv_pkt()
+            msg = p[0]
+            if msg in (2, 4):  # IGNORE / DEBUG
+                continue
+            if msg == 80:  # GLOBAL_REQUEST
+                if len(p) >= 6:
+                    nl = struct.unpack(">I", p[1:5])[0]
+                    want_reply = p[5 + nl]
+                    if want_reply:
+                        self._send_pkt(b"\x52")  # REQUEST_FAILURE
+                continue
+            if msg == 99:  # CHANNEL_SUCCESS
+                exec_accepted = True
+                pump_stdin()
+            elif msg == 100:  # CHANNEL_FAILURE
+                raise RuntimeError(f"SSH exec rejected: {cmd}")
+            elif msg == 93:  # CHANNEL_WINDOW_ADJUST
+                add_win = struct.unpack(">I", p[5:9])[0]
+                peer_win += add_win
+            elif msg == 94:  # CHANNEL_DATA
+                dlen = struct.unpack(">I", p[5:9])[0]
+                stdout_buf.extend(p[9 : 9 + dlen])
+                local_win_left -= dlen
+                if local_win_left < local_init_win // 2:
+                    self._send_pkt(b"\x5d" + struct.pack(">II", peer_chan, local_init_win // 2))
+                    local_win_left += local_init_win // 2
+            elif msg == 95:  # CHANNEL_EXTENDED_DATA
+                dlen = struct.unpack(">I", p[9:13])[0]
+                stderr_buf.extend(p[13 : 13 + dlen])
+                local_win_left -= dlen
+                if local_win_left < local_init_win // 2:
+                    self._send_pkt(b"\x5d" + struct.pack(">II", peer_chan, local_init_win // 2))
+                    local_win_left += local_init_win // 2
+            elif msg == 98:  # CHANNEL_REQUEST
+                nl = struct.unpack(">I", p[5:9])[0]
+                rtype = p[9 : 9 + nl]
+                pos = 9 + nl
+                want_reply = p[pos]
+                pos += 1
+                if rtype == b"exit-status" and pos + 4 <= len(p):
+                    exit_code = struct.unpack(">I", p[pos : pos + 4])[0]
+                if want_reply:
+                    self._send_pkt(b"\x63" + struct.pack(">I", peer_chan))
+            elif msg == 97:  # CHANNEL_CLOSE
+                self._send_pkt(b"\x61" + struct.pack(">I", peer_chan))
+                break
+
+        return (
+            0 if exit_code is None else exit_code,
+            stdout_buf.decode("utf-8", "replace"),
+            stderr_buf.decode("utf-8", "replace"),
+        )
+
+
+def run_remote(args: argparse.Namespace, cmd: str, stdin_bytes: Optional[bytes] = None, timeout: float = 120.0) -> Tuple[int, str, str]:
+    pw = args.password or os.environ.get("RD08_SSH_PASSWORD")
+    if args.use_system_ssh:
+        ssh_cmd = [
+            "ssh",
+            "-p",
+            str(args.port),
+            "-o",
+            "StrictHostKeyChecking=no",
+            "-o",
+            "HostKeyAlgorithms=+ssh-rsa",
+            "-o",
+            "PubkeyAcceptedAlgorithms=+ssh-rsa",
+            f"{args.user}@{args.host}",
+            cmd,
+        ]
+        res = subprocess.run(ssh_cmd, input=stdin_bytes, capture_output=True, timeout=timeout, check=False)
+        return res.returncode, res.stdout.decode("utf-8", "replace"), res.stderr.decode("utf-8", "replace")
+
+    if not pw:
+        raise SystemExit("ERROR: pass --password <pw> or set RD08_SSH_PASSWORD (or use --use-system-ssh)")
+
+    with PureSSHv2Client(args.host, args.port, args.user, pw, timeout=min(timeout, 20.0)) as cli:
+        return cli.exec_cmd(cmd, stdin_bytes=stdin_bytes, timeout=timeout)
+
+
+def cmd_fetch(args: argparse.Namespace) -> int:
+    gh_bin, gh_env = find_gh_cmd()
+    out_dir = pathlib.Path(args.out).resolve()
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    run_id = args.run_id
+    if not run_id:
+        res = subprocess.run(
+            [
+                gh_bin,
+                "run",
+                "list",
+                "-R",
+                args.repo,
+                "--status",
+                "success",
+                "--limit",
+                "1",
+                "--json",
+                "databaseId",
+                "-q",
+                ".[0].databaseId",
+            ],
+            env=gh_env,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        run_id = res.stdout.strip()
+    if not run_id:
+        raise SystemExit(f"ERROR: no successful workflow runs found on {args.repo}")
+
+    print(f"==> Downloading {DEFAULT_ARTIFACT} from {args.repo} run #{run_id}...")
+    for item in out_dir.iterdir():
+        if item.is_dir():
+            shutil.rmtree(item)
+        else:
+            item.unlink()
+
+    subprocess.run(
+        [
+            gh_bin,
+            "run",
+            "download",
+            run_id,
+            "-R",
+            args.repo,
+            "-n",
+            DEFAULT_ARTIFACT,
+            "-D",
+            str(out_dir),
+        ],
+        env=gh_env,
+        check=True,
+    )
+
+    tgz = out_dir / "rd08-openwrt-6.18-bundle.tar.gz"
+    if not tgz.is_file():
+        raise SystemExit(f"ERROR: expected tarball missing in {out_dir}")
+    with tarfile.open(tgz, "r:gz") as tf:
+        tf.extractall(out_dir)
+
+    bdir = out_dir / "openwrt-boot"
+    manifest = validate_bundle_dir(bdir)
+    print(f"==> Bundle ready at {bdir}:")
+    for name, (sz, digest) in manifest.items():
+        print(f"  {name:<20s}  {sz:10d} bytes  sha256={digest[:16]}...")
+    return 0
+
+
+def cmd_stage(args: argparse.Namespace) -> int:
+    src = pathlib.Path(args.bundle).resolve()
+    tmp_dir = pathlib.Path("/tmp/rd08-stage-unpack")
+    if tmp_dir.exists():
+        shutil.rmtree(tmp_dir)
+    try:
+        bdir = resolve_bundle_source(src, tmp_dir)
+        manifest = validate_bundle_dir(bdir)
+        print("==> Local bundle verified cleanly.")
+
+        rc, out, err = run_remote(
+            args,
+            "uname -r; df -k /data/other /data/other_vol | awk 'NR==2 || NR==3 {print $4, $6}'",
+        )
+        if rc != 0:
+            raise SystemExit(f"ERROR checking router state (rc={rc}): {err}")
+        lines = [ln.strip() for ln in out.splitlines() if ln.strip()]
+        if not lines or not lines[0].startswith("5.4"):
+            raise SystemExit(f"ERROR: router must be on stock 5.4 kernel before staging (got: {lines[:1]})")
+        for ln in lines[1:]:
+            parts = ln.split()
+            if len(parts) == 2:
+                avail_kb, mnt = int(parts[0]), parts[1]
+                if mnt == "/data/other" and avail_kb < 40 * 1024:
+                    raise SystemExit(f"ERROR: /data/other has only {avail_kb} KiB free (< 40 MiB)")
+                if mnt == "/data/other_vol" and avail_kb < 10 * 1024:
+                    raise SystemExit(f"ERROR: /data/other_vol has only {avail_kb} KiB free (< 10 MiB)")
+
+        rc, _, err = run_remote(args, f"mkdir -p {REMOTE_BOOT_DIR}")
+        if rc != 0:
+            raise SystemExit(f"ERROR creating {REMOTE_BOOT_DIR}: {err}")
+
+        for name, (sz, digest) in manifest.items():
+            data = (bdir / name).read_bytes()
+            dst = f"{REMOTE_BOOT_DIR}/{name}"
+            print(f"==> Uploading {name} ({sz} bytes) -> {dst}...")
+            rc, _, err = run_remote(args, f"cat > {dst}.tmp && mv -f {dst}.tmp {dst}", stdin_bytes=data, timeout=180.0)
+            if rc != 0:
+                raise SystemExit(f"ERROR uploading {name} (rc={rc}): {err}")
+            if name in EXECUTABLE_BUNDLE_FILES:
+                run_remote(args, f"chmod +x {dst}")
+
+        rc, out, err = run_remote(args, f"cd {REMOTE_BOOT_DIR} && sha256sum " + " ".join(REQUIRED_BUNDLE_FILES))
+        if rc != 0:
+            raise SystemExit(f"ERROR running remote sha256sum: {err}")
+        remote_hashes: Dict[str, str] = {}
+        for ln in out.splitlines():
+            parts = ln.strip().split()
+            if len(parts) >= 2:
+                remote_hashes[parts[1]] = parts[0]
+
+        for name, (_, digest) in manifest.items():
+            if remote_hashes.get(name) != digest:
+                raise SystemExit(f"ERROR: sha256 mismatch on {name}: local={digest} remote={remote_hashes.get(name)}")
+
+        print("==> Staging complete and all 7 SHA256 checksums verified.")
+        return 0
+    finally:
+        if tmp_dir.exists():
+            shutil.rmtree(tmp_dir)
+
+
+def cmd_preflight(args: argparse.Namespace) -> int:
+    for sub in ["status", "test-abi", "dry-run", "test-persist", "kmod-dry-run"]:
+        print(f"\n==> Running zero-downtime check: {sub}...")
+        rc, out, err = run_remote(args, f"sh {REMOTE_BOOT_DIR}/kexec-safe-boot.sh {sub}", timeout=90.0)
+        if out:
+            print(out.rstrip())
+        if err:
+            print(err.rstrip(), file=sys.stderr)
+        if rc != 0:
+            raise SystemExit(f"Preflight failed at step '{sub}' (rc={rc})")
+    print("\n==> ALL ZERO-DOWNTIME PREFLIGHT CHECKS PASSED.")
+    return 0
+
+
+def cmd_verify_618(args: argparse.Namespace) -> int:
+    script = (
+        "echo '=== uname ==='; uname -a; "
+        "echo '=== BTF ==='; ls -lh /sys/kernel/btf/vmlinux 2>&1 || true; "
+        "echo '=== bpftool feature ==='; bpftool feature 2>&1 | head -n 35 || true; "
+        "echo '=== nft list ruleset ==='; nft list ruleset 2>&1 | head -n 40 || true; "
+        "echo '=== overlay & storage ==='; mount | grep -E 'other_vol|overlay' || true; df -h /mnt/other_vol 2>&1 || true; "
+        "echo '=== network & wifi ==='; ip -4 addr show; iw dev 2>&1 || true; "
+        "echo '=== cgroup2 ==='; mount | grep cgroup || true"
+    )
+    rc, out, err = run_remote(args, script, timeout=30.0)
+    print(out.rstrip())
+    if err:
+        print(err.rstrip(), file=sys.stderr)
+    return rc
+
+
+def cmd_dump_log(args: argparse.Namespace) -> int:
+    rc, out, err = run_remote(args, f"sh {REMOTE_BOOT_DIR}/kexec-safe-boot.sh dump-log", timeout=45.0)
+    print(out.rstrip())
+    if err:
+        print(err.rstrip(), file=sys.stderr)
+    if args.save:
+        p = pathlib.Path(args.save)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(out + ("\n" + err if err else ""), encoding="utf-8")
+        print(f"==> Saved postmortem log to {p}")
+    return rc
+
+
+def cmd_boot_once(args: argparse.Namespace) -> int:
+    flags: List[str] = []
+    if args.skip_dev_shutdown:
+        flags.append("--skip-dev-shutdown")
+    if args.skip_syscore:
+        flags.append("--skip-syscore")
+    if args.no_rmmod:
+        flags.append("--no-rmmod")
+    flag_str = " ".join(flags)
+
+    print(f"==> Triggering detached kexec boot-once (flags='{flag_str or 'none'}')...")
+    launch_cmd = (
+        f"(sleep 1; sh {REMOTE_BOOT_DIR}/kexec-safe-boot.sh boot-once {flag_str}) "
+        ">/tmp/rd08-boot-once.log 2>&1 </dev/null &"
+    )
+    rc, _, err = run_remote(args, launch_cmd, timeout=20.0)
+    if rc != 0:
+        raise SystemExit(f"ERROR launching boot-once (rc={rc}): {err}")
+
+    print("==> Waiting 12s for kexec handoff & early init...")
+    time.sleep(12)
+
+    deadline = time.monotonic() + float(args.timeout)
+    while time.monotonic() < deadline:
+        try:
+            rc, out, _ = run_remote(args, "uname -r", timeout=8.0)
+            if rc == 0:
+                rel = out.strip()
+                print(f"==> Router SSH responded: kernel={rel}")
+                if rel.startswith("6."):
+                    print("==> SUCCESS: Linux 6.18 OpenWrt is UP! Running verify-618...")
+                    cmd_verify_618(args)
+                    return 0
+                if rel.startswith("5.4"):
+                    print("==> ROLLBACK DETECTED: Router returned to stock 5.4; collecting post-mortem logs...")
+                    ts = time.strftime("%Y%m%d-%H%M%S")
+                    save_path = pathlib.Path("build") / f"postmortem-{ts}.log"
+                    save_args = argparse.Namespace(**vars(args), save=str(save_path))
+                    cmd_dump_log(save_args)
+                    return 1
+        except Exception:
+            pass
+        time.sleep(4)
+
+    raise SystemExit(f"ERROR: Timed out after {args.timeout}s waiting for router {args.host} SSH.")
+
+
+def cmd_reboot_stock(args: argparse.Namespace) -> int:
+    rc, out, err = run_remote(args, "/usr/sbin/rd08-reboot-stock", timeout=20.0)
+    if out:
+        print(out.rstrip())
+    if err:
+        print(err.rstrip(), file=sys.stderr)
+    return rc
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(description="RD08 Xiaomi BE6500 Pro staged Linux 6.18 kexec helper")
+    p.add_argument("--host", default=DEFAULT_HOST)
+    p.add_argument("--port", type=int, default=DEFAULT_PORT)
+    p.add_argument("--user", default=DEFAULT_USER)
+    p.add_argument("--password", default=None, help="SSH password (or set RD08_SSH_PASSWORD)")
+    p.add_argument("--use-system-ssh", action="store_true", help="Use system `ssh` binary instead of pure-Python SSHv2")
+
+    sub = p.add_subparsers(dest="command", required=True)
+
+    sp_fetch = sub.add_parser("fetch", help="Download rd08-openwrt-6.18-bundle artifact from GitHub Actions")
+    sp_fetch.add_argument("--repo", default=DEFAULT_REPO)
+    sp_fetch.add_argument("--run-id", default=None)
+    sp_fetch.add_argument("--out", default="build/bundle")
+
+    sp_stage = sub.add_parser("stage", help="Safely upload bundle to /data/other/openwrt-boot on stock 5.4")
+    sp_stage.add_argument("--bundle", default="build/bundle/openwrt-boot")
+
+    sub.add_parser("preflight", help="Run zero-downtime status/test-abi/dry-run/test-persist/kmod-dry-run")
+
+    sp_boot = sub.add_parser("boot-once", help="Trigger one-shot kexec into 6.18 and poll until 6.18 or rollback")
+    sp_boot.add_argument("--skip-dev-shutdown", action="store_true")
+    sp_boot.add_argument("--skip-syscore", action="store_true")
+    sp_boot.add_argument("--no-rmmod", action="store_true")
+    sp_boot.add_argument("--timeout", type=int, default=150)
+
+    sub.add_parser("verify-618", help="Verify Linux 6.18 BTF, bpftool, nftables, overlay, network, wifi")
+
+    sp_dump = sub.add_parser("dump-log", help="Collect 4-layer kexec + ramoops + 6.18 diag logs from stock 5.4")
+    sp_dump.add_argument("--save", default=None)
+
+    sub.add_parser("reboot-stock", help="Reboot cleanly from OpenWrt 6.18 back to stock MiWiFi")
+    return p
+
+
+def main() -> int:
+    parser = build_parser()
+    args = parser.parse_args()
+
+    dispatch = {
+        "fetch": cmd_fetch,
+        "stage": cmd_stage,
+        "preflight": cmd_preflight,
+        "boot-once": cmd_boot_once,
+        "verify-618": cmd_verify_618,
+        "dump-log": cmd_dump_log,
+        "reboot-stock": cmd_reboot_stock,
+    }
+    return dispatch[args.command](args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
