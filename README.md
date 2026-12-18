@@ -2,7 +2,9 @@
 
 小米路由器 **BE6500 Pro (`RD08`)** 的**零刷机改分区、失败自动回退原厂** Linux 6.18 OpenWrt / ImmortalWrt `kexec` 二段热引导方案，专为启用现代 **eBPF / BTF / CO-RE（`dae`、`sing-box` eBPF）** 与隔离的 **`nftables`（`firewall4`）** 环境设计。
 
-> 当前仓库为**纯本地开发与构建阶段产物**：所有 `.ko` 内核模块、静态工具、DTS 与 OpenWrt 6.18 构建配置均在本机完成与验证，**尚未向路由器写入任何文件或执行跳转**。
+> 当前状态：Linux 6.18 构建包（CI Run `#50277994993`）与加固版 Stage-1 工具链已部署至路由器 `/data/other/openwrt-boot/`，实机零停机 `preflight`（5/5）与本机 `make test`（8/8）全部通过；目前路由器保持在干净的原厂 `5.4.213` 稳态，待代码 Review 后再进行下一次带 30 秒 KPSS 硬件看门狗联锁的 `boot-once` 测试。
+>
+> 代码审阅入口（含硬件取证、踩坑复盘与 7 个高风险 Review 检查项）：[docs/TECHNICAL_REVIEW.md](docs/TECHNICAL_REVIEW.md)。
 
 ## 为什么需要这套方案
 
@@ -17,19 +19,23 @@
 rd08-kexec-openwrt/
 ├── include/rd08_kexec_uapi.h           # 内核态与用户态共享 UAPI 及 RD08 安全物理内存边界
 ├── kmod/
-│   ├── mi54_mod_abi.h                  # 精确匹配实机 5.4.213 的 freestanding .ko ABI
-│   ├── abi_test.c                      # Phase-2 零风险只读探测模块 (EL1/TCR/MAIR/syms)
+│   ├── mi54_mod_abi.h                  # 精确匹配实机 5.4.213 的 freestanding .ko ABI (含 SW_TTBR0_PAN 与 AT S1E1R)
+│   ├── abi_test.c                      # Phase-2 零风险只读探测模块 (EL1/TCR/MAIR/SW_PAN/syms)
 │   ├── arm64_trampoline.S              # 关 MMU/缓存 -> 物理页搬运 -> ic iallu -> 跳转新内核
-│   ├── rd08_kexec.c                    # /dev/rd08_kexec 驱动 (AT S1E1R 硬件翻译 + 2MB idmap + 看门狗)
+│   ├── rd08_kexec.c                    # /dev/rd08_kexec 驱动 (AT S1E1R + 2MB idmap + KPSS WDT 硬联锁 + READ_DIAG)
 │   └── Makefile
 ├── tools/
 │   ├── fdt_patch.{c,h}                 # FDT /chosen (bootargs + initrd) 二进制补丁器
 │   ├── rd08-kexec-load.c               # ARM64 Image 校验 + /proc/iomem 安全检查 + 加载器
-│   ├── ramoops-dump.c                  # 读取 0x7e000000 ramoops + 0x7e100000 kexec 黑匣子
+│   ├── ramoops-dump.c                  # 读取 0x57f00000 主黑匣子 / 0x7e000000 ramoops / 0x7e100000 回退 (支持 READ_DIAG)
 │   └── Makefile
+├── docs/
+│   ├── ARCHITECTURE.md                 # 分区隔离、内存布局与四层防变砖机制说明
+│   └── TECHNICAL_REVIEW.md             # 工程技术综述、实机取证与 Code Review 检查清单
 ├── scripts/
 │   ├── setup-toolchain.sh              # 下载/校验 Bootlin aarch64-musl 独立交叉工具链
-│   └── kexec-safe-boot.sh              # BusyBox ash 控制脚本 (status/test-abi/test-persist/kmod-dry-run/dry-run/boot-once/auto-boot/dump-log)
+│   ├── seed-stock-config.sh            # 提取原厂 Wi-Fi / PPPoE / root 哈希到隔离 6.18 overlay (0600 仅存路由器本地)
+│   └── kexec-safe-boot.sh              # BusyBox ash 总控脚本 (status/test-abi/test-persist/kmod-dry-run/dry-run/boot-once/auto-boot/dump-log)
 ├── openwrt/
 │   ├── dts/ipq5322-xiaomi-be6500-pro.dts # 1GB RAM + ramoops@7e000000 + GPIO39/37 LED + QCA8386 + ath12k
 │   ├── config/rd08-ebpf.config         # Linux 6.18 BTF/eBPF/CO-RE + firewall4(nftables) + bpftool/tc-bpf (代理程序由 mi-singbox 等独立投放)
@@ -64,12 +70,12 @@ make test
 
 ## 强制断电恢复与防脚本 Bug 保障
 
-* **Phase 1–3（手动试飞期，未启用 `auto-boot`）**：**随时直接拔电重插，100% 回到原厂 MiWiFi。** `kexec-safe-boot.sh boot-once` 先完成全部只读预检（`Image` 头校验、DTB 补丁、`--dry-run` 物理内存边界检查、`insmod` 与 `/dev/rd08_kexec` 就绪）才会停原厂服务；一旦进入停网阶段，已预先把 `procd` KPSS 看门狗延长至 90 秒并挂上 `EXIT -> sync; reboot -f` 兜底，哪怕脚本报错或内核模块 unload 卡死，最多 90 秒内也会自动冷重启回原厂。
+* **Phase 1–3（手动试飞期，未启用 `auto-boot`）**：**随时直接拔电重插，100% 回到原厂 MiWiFi。** `kexec-safe-boot.sh boot-once` 先完成全部只读预检（`Image` 头校验、DTB 补丁、`--dry-run` 物理内存边界检查、`insmod` 与 `/dev/rd08_kexec` 就绪）才会停原厂服务；停网前先刷新 `procd` KPSS 看门狗为 `30s`（硬件上限 `32s`）并挂上 `EXIT -> sync; reboot -f` 兜底，随后在 `rd08_kexec.ko` 内核态于 `device_shutdown()` **之前**执行 KPSS 硬件 WDT MMIO 重写与回读硬联锁（失败直接报错退出，绝不静默冒险），并于 `syscore_shutdown()` **之后**无条件重激活。哪怕驱动卸载卡死或早期 6.18 引导挂起，最多 30 秒内也会自动硬件复位回原厂。
 * **Phase 4（启用 `auto-boot` 自启期）**：
-  * **6.18 内核自身启动/网卡崩溃**：不喂狗 90 秒自动回原厂；原厂检测到上次未清除的 `kexec_trial` 锁文件，立刻写入 `auto_boot_disabled` 并永久停留在原厂 MiWiFi。
+  * **6.18 内核自身启动/网卡崩溃**：不喂狗 30 秒自动回原厂；原厂检测到上次未清除的 `kexec_trial` 锁文件，立刻写入 `auto_boot_disabled` 并永久停留在原厂 MiWiFi。
   * **6.18 成功清锁后误操作断网/死循环**：**两次断电即可必回原厂**（拔电 -> 通电等待橙灯慢闪约 20 秒窗口 -> 再拔电 -> 通电后因 `kexec_trial` 已落盘且未清除，直接触发回退锁死原厂）；或在橙灯慢闪的 20 秒窗口内 **按住机身物理 `Mesh` 键（GPIO 16，不影响任何原厂配置）** 立即中止当次引导并锁定原厂。
 
-详细硬件内存地图、隔离架构与安全回退机制见 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)。
+详细硬件内存地图、隔离架构、安全回退机制与 Code Review 清单见 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) 与 [docs/TECHNICAL_REVIEW.md](docs/TECHNICAL_REVIEW.md)。
 
 ## 宿主机上机编排工具（准备就绪后使用）
 
@@ -80,9 +86,12 @@ make test
 # 2. 安全推送 7 个文件到路由器 /data/other/openwrt-boot/（零触碰引导区与原厂配置）
 ./host/rd08-bringup.py --password <ssh_pw> stage
 
-# 3. 零断网执行全部只读预检 (status / test-abi / dry-run / test-persist / kmod-dry-run)
+# 3. (可选，路由器本机执行) 从原厂配置隔离迁移 Wi-Fi/PPPoE/root 口令到 6.18 overlay (0600 仅存路由器本地)
+#    sh /data/other/openwrt-boot/seed-stock-config.sh
+
+# 4. 零断网执行全部只读预检 (status / test-abi / dry-run / test-persist / kmod-dry-run)
 ./host/rd08-bringup.py --password <ssh_pw> preflight
 
-# 4. 单次跳转试飞 6.18 并自动轮询验收（若回退 5.4 则自动拉回 4 层排障日志）
+# 5. 单次跳转试飞 6.18 并自动轮询验收（若回退 5.4 则自动拉回 4 层排障日志）
 ./host/rd08-bringup.py --password <ssh_pw> boot-once
 ```

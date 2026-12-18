@@ -25,12 +25,16 @@
 实机 `/proc/iomem` 与 `/proc/device-tree/reserved-memory` 校验结果：
 * `0x40000000 - 0x49afffff`：原厂 5.4 内核占用；
 * `0x49b00000 - 0x562fffff`：高通 TZ / TME / SMEM / U-Boot / WCNSS / MLO / QCN9224 硬件保护保留区（**绝对禁区**）；
-* `0x56300000 - 0x7dffffff`：**安全可用 637 MiB 连续物理内存**（`rd08_kexec.ko` 与 `rd08-kexec-load` 双重硬校验所有段必须落在此区间内）：
-  * `0x58000000`：`Image`（含内嵌 zstd initramfs）
-  * `0x5c000000`：`rd08.dtb`（自动跳过 `Image` header 中声明的 `.bss` 占用区 `image_size`）
+* `0x56300000 - 0x7dffffff`：**安全可用连续物理内存窗**（`rd08_kexec.ko` 与 `rd08-kexec-load` 双重硬校验所有分段与暂存分配页必须落在此区间，且避开如下诊断页）：
+  * `0x57f00000 - 0x57f00fff`（`4 KiB`）：**主 `kexec` 飞行黑匣子 (`RD08_TRACE_LOW_PHYS_ADDR`, `RD8T`)**。实测原厂 `5.4.213` 重启时会在 `0x7e4f4000` 下方通过 top-down `memblock` 分配内核心态空间（将 `0x7e100000` 覆写为 `0x57ac6e9d` = `STACK_END_MAGIC`），因此将主黑匣子迁至内核入口紧下方的低地址物理页，精确区分卡在 `device_shutdown()`、`syscore_shutdown()`、`gic_cpu_if_down()`、还是 MMU-off 汇编搬运步，并回传 `bytes_copied` 与目标地址魔数；
+  * `0x58000000`：`Image`（含内嵌 zstd initramfs，实测 `41,117,704 B`）；
+  * `0x5a800000`：`rd08.dtb`（自动紧跟 `kernel_load_pa + image_size` 并按 `2 MiB` 对齐，实测 `30,872 B`）；
 * `0x7e000000 - 0x7e0fffff`（`1 MiB`）：专属保留给 Linux 6.18 的 **`pstore/ramoops` (`no-map`)**，记录内核早期 console 与 panic 栈；
-* `0x7e100000 - 0x7e100fff`（`4 KiB`）：**`kexec` 飞行黑匣子 (`kexec_trace`, `no-map`)**。即使跳转在新内核打印第一个 `earlycon` 字符之前就卡死，也能精确分辨死在 Stage-1 `device_shutdown()`、`syscore_shutdown()`、`gic_cpu_if_down()`、还是 MMU-off 汇编搬运的哪一步，并回传 `bytes_copied` 与目标地址魔数；
-* `0x7e4f4000 - 0x7f6fffff`：保留给原厂上层固件缓冲区，不触碰。
+* `0x7e100000 - 0x7e100fff`（`4 KiB`）：兼容/回退黑匣子槽位（保留只读检查）；
+* `0x7e4f4000 - 0x7f6fffff`：保留给原厂上层保留区及 top-down `memblock`，不触碰；
+* `0x7f700000 - 0x7fffffff`（`9 MiB`）：`dma_pool1@1` (`no-map`)，禁止触碰。
+
+> **原厂 `5.4.213` 内核取证适配**：由于实机启用了 `CONFIG_STRICT_DEVMEM=y` + `CONFIG_IO_STRICT_DEVMEM=y` 及 `CONFIG_ARM64_SW_TTBR0_PAN=y`，[ramoops-dump.c](../tools/ramoops-dump.c) 通过 `/dev/rd08_kexec` 的只读 ioctl `RD08_KEXEC_IOC_READ_DIAG` 读取上述安全诊断物理窗，[mi54_mod_abi.h](../kmod/mi54_mod_abi.h) 封装了与原厂 `x_tables.ko` 一致的 `mi54_copy_{from,to}_user` 切换包装。更多细节见 [TECHNICAL_REVIEW.md](TECHNICAL_REVIEW.md)。
 
 ---
 
@@ -39,9 +43,9 @@
 1. **物理层（防永久变砖）**：全程零刷写 `0:SBL1`、`0:APPSBL` 与 `rootfs`/`rootfs_1` 分区；任何阶段直接拔掉电源重插，BootROM 和 U-Boot 都只会从只读签名分区启动原厂 MiWiFi。
 2. **脚本与模块挂死兜底层（防停网失联）**：`kexec-safe-boot.sh boot-once` 严格分为两阶段：
    * **停网前只读预检**：先依次检查 `Image.gz` 解压、`rd08-kexec-load --dry-run`、`insmod rd08_kexec.ko`、`/dev/rd08_kexec` 设备节点；此阶段任意步骤失败都直接退出，原厂网络与 SSH 保持完全不断线。
-   * **停网前双保险上锁**：所有预检通过后、在停 `mi-singbox`/Wi-Fi/`rmmod` 之前，先通过 `ubus call system watchdog` 将 KPSS 硬件看门狗设为 90 秒 (`magicclose=false`) 并停止用户态续命，同时注册 BusyBox `EXIT` 陷阱 (`sync; reboot -f`)。`rd08-kexec-load --exec` 失败时亦保留看门狗开启且不写入 `'V'`。因此无论是驱动 unload 内核挂死还是加载器报错，路由器都会在 0–90 秒内硬件复位回原厂。
+   * **停网前后硬件看门狗硬联锁**：所有预检通过后注册 BusyBox `EXIT` 陷阱 (`sync; reboot -f`) 并保持 `procd` KPSS 看门狗处于活跃喂狗态（`timeout=30, frequency=5, magicclose=false`，绝不调用 `watchdog stop:true`）。进入 `rd08_kexec.ko` 的 `handle_exec()` 后，先在 `device_shutdown()` **之前**通过 `ioremap(0x0b017000)` 写回 KPSS WDT 使能/喂狗寄存器并**回读 `EN & 1` 校验**（失败则返回 `-ENODEV`/`-EIO` 立即中止）；即使 `device_shutdown()` 卸载 `qcom_wdt` 驱动，于 `syscore_shutdown()` **之后**仍会再次**无条件**重写 `WDT_EN |= 1` 与 `WDT_RST = 1`。因此任何后续卡死都会在最多 30 秒内触发硬件硬复位回原厂。
 3. **状态机回退层（防 6.18 启动崩溃/断网循环）**：
-   * **Phase 1–3（手动调试期，默认关闭 `auto_boot_enabled`）**：手动执行 `kexec-safe-boot.sh boot-once` 会在 preflight 通过后写入 `kexec_trial`。若 6.18 内核挂死则 90 秒硬件 WDT 自动回原厂；若 6.18 启动到了用户态但 `br-lan` IPv4 或 `dropbear` 60 秒内没起来，[rd08-healthcheck](file:///data0/codes/rd08-kexec-openwrt/openwrt/files/etc/init.d/rd08-healthcheck) 会先把现场快照写入 `/mnt/other_vol/openwrt/state/last_618_diag.log` 并自动 `reboot` 回原厂。任何时刻**拔电 1 次**也会立即回到原厂。
+   * **Phase 1–3（手动调试期，默认关闭 `auto_boot_enabled`）**：手动执行 `kexec-safe-boot.sh boot-once` 会在 preflight 通过后写入 `kexec_trial`。若 6.18 内核挂死则 30 秒硬件 WDT 自动回原厂；若 6.18 启动到了用户态但 `br-lan` IPv4 或 `dropbear` 60 秒内没起来，[rd08-healthcheck](file:///data0/codes/rd08-kexec-openwrt/openwrt/files/etc/init.d/rd08-healthcheck) 会先把现场快照写入 `/mnt/other_vol/openwrt/state/last_618_diag.log` 并自动 `reboot` 回原厂。任何时刻**拔电 1 次**也会立即回到原厂。
    * **Phase 4（显式执行 `enable-auto` 后的自启期）**：`kexec-safe-boot.sh auto-boot` 在跳转前会先落盘 `kexec_trial` 并开启 **20 秒橙灯慢闪宽限窗**，只有在 6.18 确认 `br-lan`（含 `inet ` 地址）与 `dropbear` 连续稳定 25 秒后才清除 `kexec_trial`。若回退检测到 `kexec_trial` 残留，会自动写入 `auto_boot_disabled` 并永久留在原厂，直到人工执行 `kexec-safe-boot.sh enable-auto`。
 4. **物理兜底逃生层（就算 6.18 已经删锁后把 `nftables`/`dae` 配挂了也能恢复）**：
    * **方法 A（任意时候双次断电）**：拔电 -> 重插通电 -> 等待路由器启动进入原厂并看到 **橙灯慢闪**（处于 20 秒自启宽限窗，`kexec_trial` 已写入闪存）-> **立即再次拔电** -> 再通电启动。此时原厂开机检测到 `kexec_trial` 仍存在，立即自动写入 `auto_boot_disabled` 并稳定亮白灯留在原厂，同时原厂 SSH (`192.168.31.1`) 全程在宽限窗内即可连入。
@@ -68,25 +72,26 @@
    ```sh
    sh /data/other/openwrt-boot/kexec-safe-boot.sh test-abi
    ```
-2. **Step 2 — 内存排布 + 温重启 DRAM 持久性探针（零断网）**
+2. **Step 2 — 内存排布 + 诊断 DRAM 只读回读探针（零断网）**
    ```sh
    sh /data/other/openwrt-boot/kexec-safe-boot.sh dry-run
    sh /data/other/openwrt-boot/kexec-safe-boot.sh test-persist
    ```
-   若想验证 RD08 U-Boot 温重启不清空 `0x7e000000..0x7e101000` DRAM，可先 `reboot` 一次再跑 `dump-log` 确认第 1 节能否看到 `CANARY` (`RD8T`)。
-3. **Step 3 — 完整 `.ko` 驱动分配 + 2 MiB idmap 演练（零断网、不停机）**
+   受 `CONFIG_STRICT_DEVMEM=y` 约束，`test-persist` 通过 `/dev/rd08_kexec`（`RD08_KEXEC_IOC_READ_DIAG`）纯只读回读 `0x57f00000`、`0x7e000000` 与 `0x7e100000`，绝不覆写未保留的现网内存。
+3. **Step 3 — 完整 `.ko` 驱动分配 + 2 MiB idmap + WDT MMIO 演练（零断网、不停机）**
    ```sh
    sh /data/other/openwrt-boot/kexec-safe-boot.sh kmod-dry-run
    ```
-   验证 `alloc_safe_page`、`AT S1E1R`、无重叠检查与 2 MiB idmap 页表构造均正常，并安全卸载模块。
+   验证 `alloc_safe_page`、`AT S1E1R`、无重叠检查、2 MiB idmap 页表构造、KPSS WDT 寄存器只读读取（`EN/STS/BARK/BITE`）与 `0x57f00000` 线性映射一致性，并安全卸载模块。
 4. **Step 4 — 首次单次跳转试飞**
    ```sh
    sh /data/other/openwrt-boot/kexec-safe-boot.sh boot-once
    ```
-   若未连上 6.18：等待最多 60–90 秒自动回原厂（或拔电重插），SSH 回原厂后一条命令拉出全部 4 层黑匣子日志：
+   若未连上 6.18：等待最多 30 秒看门狗自动硬件复位回原厂（或拔电重插），SSH 回原厂后一条命令拉出全部 4 层黑匣子与持久化加载日志：
    ```sh
    sh /data/other/openwrt-boot/kexec-safe-boot.sh dump-log
    ```
+   注：`boot-once` 会把 `[loader] step 1..4` 过程日志持久化写入 `/data/other_vol/openwrt/state/last_boot.log`，`dump-log` 会依次展示 `0x57f00000` 主黑匣子、`0x7e100000` 回退黑匣子、`last_boot.log`、`ramoops` 及 `last_618_*.log`。
 5. **Step 5 — Flight Recorder Stage 故障速查与隔离参数**
 
 | `dump-log` 黑匣子卡住阶段 | 定位结论 | 下一步隔离排查参数 |
