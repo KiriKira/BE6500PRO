@@ -109,12 +109,37 @@ def validate_bundle_dir(bundle_dir: pathlib.Path) -> Dict[str, Tuple[int, str]]:
     return manifest
 
 
+def safe_extractall(tf: tarfile.TarFile, dest: pathlib.Path) -> None:
+    """Extract a tarball guarding against path traversal / symlink escapes.
+
+    Uses the 'data' filter on Python 3.12+ (rejects absolute paths, '..',
+    device nodes and unsafe links). On older runtimes it falls back to a manual
+    containment check so a malicious bundle cannot write outside *dest*.
+    """
+    dest = dest.resolve()
+    try:
+        tf.extractall(dest, filter="data")  # type: ignore[call-arg]
+        return
+    except TypeError:
+        pass  # Python < 3.12: no filter kwarg
+    base = str(dest)
+    for member in tf.getmembers():
+        target = (dest / member.name).resolve()
+        if os.path.commonpath([base, str(target)]) != base:
+            raise SystemExit(f"ERROR: refusing unsafe tar member path: {member.name!r}")
+        if member.issym() or member.islnk():
+            link = (dest / member.name).parent.joinpath(member.linkname).resolve()
+            if os.path.commonpath([base, str(link)]) != base:
+                raise SystemExit(f"ERROR: refusing unsafe tar link: {member.name!r} -> {member.linkname!r}")
+    tf.extractall(dest)
+
+
 def resolve_bundle_source(src: pathlib.Path, work_tmp: pathlib.Path) -> pathlib.Path:
     if src.is_file() and (src.name.endswith(".tar.gz") or src.name.endswith(".tgz")):
         ext_dir = work_tmp / "extracted"
         ext_dir.mkdir(parents=True, exist_ok=True)
         with tarfile.open(src, "r:gz") as tf:
-            tf.extractall(ext_dir)
+            safe_extractall(tf, ext_dir)
         src = ext_dir
     if (src / "openwrt-boot").is_dir() and not (src / "Image.gz").is_file():
         return src / "openwrt-boot"
@@ -508,7 +533,7 @@ def cmd_fetch(args: argparse.Namespace) -> int:
     if not tgz.is_file():
         raise SystemExit(f"ERROR: expected tarball missing in {out_dir}")
     with tarfile.open(tgz, "r:gz") as tf:
-        tf.extractall(out_dir)
+        safe_extractall(tf, out_dir)
 
     bdir = out_dir / "openwrt-boot"
     manifest = validate_bundle_dir(bdir)
@@ -704,7 +729,11 @@ def build_parser() -> argparse.ArgumentParser:
     sp_boot.add_argument("--skip-dev-shutdown", action="store_true")
     sp_boot.add_argument("--skip-syscore", action="store_true")
     sp_boot.add_argument("--no-rmmod", action="store_true")
-    sp_boot.add_argument("--timeout", type=int, default=150)
+    # 6.18 cold-boots an initramfs, mounts UBIFS/overlay and runs uci-defaults
+    # before SSH answers; 150s was too tight and misread a slow-but-OK boot as a
+    # failure. 300s comfortably covers a healthy boot while still well under a
+    # genuine hang's WDT rollback.
+    sp_boot.add_argument("--timeout", type=int, default=300)
 
     sub.add_parser("verify-618", help="Verify Linux 6.18 BTF, bpftool, nftables, overlay, network, wifi")
 

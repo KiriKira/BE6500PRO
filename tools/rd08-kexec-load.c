@@ -166,6 +166,79 @@ static int validate_pa_range(const char *label, uint64_t pa, uint64_t size,
 	return 0;
 }
 
+/*
+ * Stock (Linux 5.4) firmware/TZ-owned no-map regions that the stage-2 (6.18)
+ * DTB MUST also keep out of the page allocator. The TEE survives kexec and may
+ * still protect or DMA into these; if 6.18 treats any as plain RAM, access
+ * faults or silent corruption follow. Derived from the stock FDT reserved-memory
+ * (see docs/UBOOT_REVERSE_ENGINEERING.md). [start, start+size).
+ */
+struct req_reserved {
+	const char *name;
+	uint64_t start;
+	uint64_t size;
+};
+
+static const struct req_reserved g_required_reserved[] = {
+	{ "tzapp",          0x49b00000ULL, 0x00600000ULL },
+	{ "bootloader",     0x4a100000ULL, 0x00400000ULL },
+	{ "sbl",            0x4a500000ULL, 0x00100000ULL },
+	{ "tz",             0x4a600000ULL, 0x00200000ULL },
+	{ "smem",           0x4a800000ULL, 0x00100000ULL },
+	{ "q6/wcss",        0x4a900000ULL, 0x02a00000ULL }, /* stock WCNSS..caldb; 6.18 q6_region covers */
+	{ "mlo_global",     0x4db00000ULL, 0x01100000ULL },
+	{ "qcn9224_pcie0",  0x4ec00000ULL, 0x05200000ULL },
+	{ "qcn9224_pcie1",  0x51e00000ULL, 0x03200000ULL },
+	{ "rsvd_vendor",    0x56200000ULL, 0x00100000ULL },
+	{ "flight_recorder",0x57f00000ULL, 0x00001000ULL },
+	{ "ramoops",        0x7e000000ULL, 0x00100000ULL },
+	{ "dma_pool1",      0x7f700000ULL, 0x00900000ULL },
+};
+
+/*
+ * Verify every required stock no-map range is covered by some reserved region
+ * declared in the stage-2 DTB. Returns the number of UNPROTECTED ranges (0 = ok),
+ * or -1 if the DTB could not be parsed.
+ */
+static int verify_stage2_reserved(const uint8_t *dtb, size_t len)
+{
+	static uint64_t rs[256], rsz[256];
+	size_t nr = 0, i, j;
+	size_t n_req = sizeof(g_required_reserved) / sizeof(g_required_reserved[0]);
+	int unprotected = 0;
+
+	if (fdt_collect_reserved(dtb, len, rs, rsz, 256, &nr) != 0) {
+		fprintf(stderr, "ERROR: could not parse reserved-memory from stage-2 DTB\n");
+		return -1;
+	}
+
+	for (i = 0; i < n_req; i++) {
+		uint64_t qs = g_required_reserved[i].start;
+		uint64_t qe = qs + g_required_reserved[i].size;
+		int covered = 0;
+		for (j = 0; j < nr; j++) {
+			uint64_t cs = rs[j];
+			uint64_t ce = rs[j] + rsz[j];
+			if (cs <= qs && ce >= qe) {
+				covered = 1;
+				break;
+			}
+		}
+		if (!covered) {
+			fprintf(stderr,
+			        "ERROR: stage-2 DTB does NOT reserve stock no-map region '%s' [0x%llx..0x%llx)\n",
+			        g_required_reserved[i].name,
+			        (unsigned long long)qs, (unsigned long long)qe);
+			unprotected++;
+		}
+	}
+
+	if (unprotected == 0)
+		printf("  reserved: all %zu stock firmware/TZ regions protected in stage-2 DTB (%zu DTB entries)\n",
+		       n_req, nr);
+	return unprotected;
+}
+
 static uint64_t lookup_kallsyms(const char *path, const char *sym_name)
 {
 	FILE *fp = fopen(path, "r");
@@ -280,6 +353,7 @@ static void usage(const char *argv0)
 		"  --iomem <path>           Override /proc/iomem (for testing)\n"
 		"  --kallsyms <path>        Override /proc/kallsyms (for testing)\n"
 		"  --dry-run                Validate memory layout, FDT & syms only\n"
+		"  --check-reserved         Verify stage-2 DTB keeps all stock firmware/TZ no-map regions, then exit\n"
 		"  --kmod-dry-run           Exercise /dev/rd08_kexec staging & idmap without jumping\n"
 		"  --exec                   Load into /dev/rd08_kexec and boot\n",
 		argv0, (unsigned long long)RD08_DEFAULT_ENTRY_PA);
@@ -288,13 +362,14 @@ static void usage(const char *argv0)
 int main(int argc, char **argv)
 {
 	const char *kernel_path = NULL, *dtb_path = NULL, *initrd_path = NULL;
-	const char *cmdline = "console=ttyMSM0,115200n8 earlycon loglevel=7";
+	const char *cmdline = "console=ttyMSM0,115200n8 earlycon loglevel=7 "
+	                      "panic=5 oops=panic pstore.compress=none watchdog.open_timeout=120";
 	const char *iomem_path = "/proc/iomem";
 	const char *kallsyms_path = "/proc/kallsyms";
 	uint64_t entry_base_pa = RD08_DEFAULT_ENTRY_PA;
 	uint64_t dtb_pa = 0, initrd_pa = 0;
 	int wdt_sec = 30;
-	int do_dry_run = 0, do_kmod_dry_run = 0, do_exec = 0;
+	int do_dry_run = 0, do_kmod_dry_run = 0, do_exec = 0, do_check_reserved = 0;
 	int skip_dev_shut = 0, skip_syscore = 0;
 	int i;
 
@@ -321,6 +396,7 @@ int main(int argc, char **argv)
 		else if (strcmp(argv[i], "--skip-dev-shutdown") == 0) skip_dev_shut = 1;
 		else if (strcmp(argv[i], "--skip-syscore") == 0) skip_syscore = 1;
 		else if (strcmp(argv[i], "--dry-run") == 0) do_dry_run = 1;
+		else if (strcmp(argv[i], "--check-reserved") == 0) do_check_reserved = 1;
 		else if (strcmp(argv[i], "--kmod-dry-run") == 0) do_kmod_dry_run = 1;
 		else if (strcmp(argv[i], "--exec") == 0) do_exec = 1;
 		else {
@@ -329,7 +405,8 @@ int main(int argc, char **argv)
 		}
 	}
 
-	if (!kernel_path || !dtb_path || (!do_dry_run && !do_kmod_dry_run && !do_exec)) {
+	if (!kernel_path || !dtb_path ||
+	    (!do_dry_run && !do_kmod_dry_run && !do_exec && !do_check_reserved)) {
 		usage(argv[0]);
 		return 2;
 	}
@@ -426,6 +503,28 @@ int main(int argc, char **argv)
 	    initrd_pa < kernel_load_pa + kernel_mem_sz && initrd_pa + initrd_len > kernel_load_pa) {
 		fprintf(stderr, "ERROR: initrd overlaps kernel+BSS\n");
 		return 1;
+	}
+
+	/*
+	 * Stage-2 reserved-memory safety: every stock firmware/TZ no-map region
+	 * must still be reserved in the DTB we are about to boot. Enforced for a
+	 * real --exec and for the standalone --check-reserved preflight. (Left out
+	 * of --dry-run so the memory-layout unit tests keep using a minimal DTB.)
+	 */
+	if (do_check_reserved || do_exec) {
+		int unprot = verify_stage2_reserved(patched_dtb, patched_dtb_len);
+		if (unprot != 0) {
+			fprintf(stderr,
+			        "ERROR: refusing to boot: %d stock firmware/TZ region(s) unprotected in stage-2 DTB\n",
+			        unprot);
+			free(kern_buf); free(dtb_buf); free(initrd_buf); free(patched_dtb);
+			return 1;
+		}
+		if (do_check_reserved && !do_exec && !do_kmod_dry_run) {
+			printf("CHECK-RESERVED PASSED.\n");
+			free(kern_buf); free(dtb_buf); free(initrd_buf); free(patched_dtb);
+			return 0;
+		}
 	}
 
 	memset(&syms, 0, sizeof(syms));

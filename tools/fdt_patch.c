@@ -198,6 +198,132 @@ static int is_chosen_name(const char *name)
 	return strcmp(name, "chosen") == 0 || strncmp(name, "chosen@", 7) == 0;
 }
 
+/*
+ * Collect every reserved physical region in the blob: both the /memreserve
+ * header map and the reg entries of the direct children of /reserved-memory.
+ * Used by the loader to verify the stage-2 DTB still protects the stock
+ * firmware/TZ carveouts. Best-effort: on any structural oddity it returns
+ * what it has gathered so far (never over-reports coverage).
+ */
+int fdt_collect_reserved(const uint8_t *dtb, size_t len,
+                         uint64_t *starts, uint64_t *sizes, size_t max, size_t *out_n)
+{
+	struct fdt_header hdr;
+	size_t n = 0, pos, end;
+	int depth = 0;
+	int in_rsvmem_at = -1;      /* depth at which the /reserved-memory node sits, else -1 */
+	uint32_t rm_addr_cells = 2, rm_size_cells = 2; /* reserved-memory defaults */
+	int rc;
+
+	if (out_n)
+		*out_n = 0;
+	rc = parse_fdt_header(dtb, len, &hdr);
+	if (rc != 0)
+		return rc;
+
+	/* 1) /memreserve map: (be64 address, be64 size) pairs, terminated by 0,0. */
+	pos = hdr.off_mem_rsvmap;
+	while (pos + 16 <= len) {
+		uint64_t a = be64_load(dtb + pos);
+		uint64_t s = be64_load(dtb + pos + 8);
+		pos += 16;
+		if (a == 0 && s == 0)
+			break;
+		if (s == 0)
+			continue;
+		if (n < max) {
+			starts[n] = a;
+			sizes[n] = s;
+			n++;
+		}
+	}
+
+	/* 2) Walk the structure block, capturing reg of /reserved-memory children. */
+	pos = hdr.off_dt_struct;
+	end = hdr.off_dt_struct + hdr.size_dt_struct;
+	while (pos + 4 <= end) {
+		uint32_t tok = be32_load(dtb + pos);
+		pos += 4;
+
+		if (tok == FDT_BEGIN_NODE) {
+			const char *name = (const char *)(dtb + pos);
+			size_t nlen = strnlen(name, end - pos);
+			depth++;
+			/* reserved-memory node is at depth 2 (/ -> reserved-memory). */
+			if (in_rsvmem_at < 0 &&
+			    (strcmp(name, "reserved-memory") == 0 ||
+			     strncmp(name, "reserved-memory@", 16) == 0))
+				in_rsvmem_at = depth;
+			pos += ALIGN4(nlen + 1);
+		} else if (tok == FDT_END_NODE) {
+			if (in_rsvmem_at >= 0 && depth == in_rsvmem_at)
+				in_rsvmem_at = -1;
+			depth--;
+		} else if (tok == FDT_PROP) {
+			uint32_t plen, nameoff;
+			const char *pname;
+			const uint8_t *pdata;
+
+			if (pos + 8 > end)
+				break;
+			plen = be32_load(dtb + pos);
+			nameoff = be32_load(dtb + pos + 4);
+			pdata = dtb + pos + 8;
+			if (pos + 8 + plen > end)
+				break;
+			if (hdr.off_dt_strings + nameoff >= len) {
+				pos += 8 + ALIGN4(plen);
+				continue;
+			}
+			pname = (const char *)(dtb + hdr.off_dt_strings + nameoff);
+
+			/* Track #address-cells/#size-cells on the reserved-memory node itself. */
+			if (in_rsvmem_at >= 0 && depth == in_rsvmem_at) {
+				if (strcmp(pname, "#address-cells") == 0 && plen == 4)
+					rm_addr_cells = be32_load(pdata);
+				else if (strcmp(pname, "#size-cells") == 0 && plen == 4)
+					rm_size_cells = be32_load(pdata);
+			}
+
+			/* reg on a direct child of reserved-memory = a reserved region. */
+			if (in_rsvmem_at >= 0 && depth == in_rsvmem_at + 1 &&
+			    strcmp(pname, "reg") == 0 &&
+			    (rm_addr_cells == 1 || rm_addr_cells == 2) &&
+			    (rm_size_cells == 1 || rm_size_cells == 2)) {
+				uint32_t tuple = (rm_addr_cells + rm_size_cells) * 4U;
+				uint32_t off = 0;
+				while (tuple > 0 && off + tuple <= plen) {
+					uint64_t a = (rm_addr_cells == 2)
+						? be64_load(pdata + off)
+						: be32_load(pdata + off);
+					uint64_t s = (rm_size_cells == 2)
+						? be64_load(pdata + off + rm_addr_cells * 4U)
+						: be32_load(pdata + off + rm_addr_cells * 4U);
+					off += tuple;
+					if (s == 0)
+						continue;
+					if (n < max) {
+						starts[n] = a;
+						sizes[n] = s;
+						n++;
+					}
+				}
+			}
+			pos += 8 + ALIGN4(plen);
+		} else if (tok == FDT_NOP) {
+			/* nothing */
+		} else if (tok == FDT_END) {
+			break;
+		} else {
+			break;
+		}
+	}
+
+	if (out_n)
+		*out_n = n;
+	return 0;
+}
+
 int fdt_patch_chosen(const uint8_t *in_dtb, size_t in_len,
                      const char *bootargs,
                      uint64_t initrd_start, uint64_t initrd_end,

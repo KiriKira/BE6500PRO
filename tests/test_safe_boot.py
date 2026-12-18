@@ -101,7 +101,18 @@ def main() -> None:
         assert not (state_dir / "kexec_trial").exists()
         assert (state_dir / "auto_boot_disabled").exists()
 
-    print("safe-boot state machine tests passed (5 cases)")
+        # 6. Hardening invariants must stay present in the script (static checks)
+        text = pathlib.Path(script).read_text(encoding="utf-8")
+        assert "start_deadman" in text, "userspace dead-man helper missing"
+        assert "trap on_exit_check EXIT HUP INT TERM PIPE" in text, "signal traps not widened past EXIT"
+        assert "--check-reserved" in text, "stage-2 reserved-memory preflight missing"
+        assert "watchdog.open_timeout=" in text, "watchdog.open_timeout cmdline guard missing"
+        assert "pstore.compress=none" in text, "pstore.compress=none cmdline guard missing"
+        assert "panic=5" in text, "panic= cmdline guard missing"
+        assert "/sys/class/remoteproc" in text, "clean Q6/WCSS remoteproc stop missing"
+        assert "ifdown wan" in text, "PPPoE WAN teardown missing"
+
+    print("safe-boot state machine tests passed (6 cases)")
 
 
 if __name__ == "__main__":

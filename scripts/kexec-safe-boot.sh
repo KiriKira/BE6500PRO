@@ -11,13 +11,24 @@ AUTO_DISABLED_FLAG="$STATE_DIR/auto_boot_disabled"
 LAST_BOOT_LOG="$STATE_DIR/last_boot.log"
 WDT_SEC="${WDT_SEC:-30}"
 GRACE_SEC="${GRACE_SEC:-20}"
+# Userspace dead-man: if the script wedges (a quiesce command sleeps, or we are
+# signalled) the HW WDT can still be kept alive by the stock kernel's watchdog
+# worker. This independent process forces a reboot-to-stock regardless.
+DEADMAN_SEC="${DEADMAN_SEC:-45}"
+DEADMAN_PID=""
 GPIO_DEBUG_FILE="${GPIO_DEBUG_FILE:-/sys/kernel/debug/gpio}"
 
 KERNEL_GZ="$BOOT_DIR/Image.gz"
 KERNEL_RAW="/tmp/rd08-Image"
 DTB_FILE="$BOOT_DIR/rd08.dtb"
 INITRD_FILE="$BOOT_DIR/initrd.cpio.zst"
-CMDLINE_DEFAULT="console=ttyMSM0,115200n8 earlycon loglevel=7 cma=0 rd08_isolated=1"
+# panic=5           : auto-reboot (->stock) 5s after any 6.18 panic instead of hanging
+# oops=panic        : turn an oops into a panic so it also rolls back
+# pstore.compress=none: keep ramoops panic records readable by ramoops-dump (6.18 defaults to deflate)
+# watchdog.open_timeout=120: the stock HW WDT is found running; without a userspace
+#                     owner the kernel pets it forever. Bound that to 120s so a
+#                     preinit/procd stall still rolls back instead of hanging.
+CMDLINE_DEFAULT="console=ttyMSM0,115200n8 earlycon loglevel=7 cma=0 rd08_isolated=1 panic=5 oops=panic pstore.compress=none watchdog.open_timeout=120"
 
 QUIESCED=0
 SKIP_RMMOD=0
@@ -84,10 +95,27 @@ arm_procd_watchdog() {
 on_exit_check() {
 	local rc="$?"
 	if [ "$QUIESCED" = "1" ]; then
-		log "ERROR after quiesce (rc=$rc) -> forcing immediate reboot to stock MiWiFi"
+		log "ERROR/signal after quiesce (rc=$rc) -> forcing immediate reboot to stock MiWiFi"
 		sync
 		reboot -f
+		# If reboot -f itself is blocked, fall through to the hardest hammer.
+		echo b > /proc/sysrq-trigger 2>/dev/null || true
 	fi
+}
+
+# Independent reboot-to-stock timer, detached via setsid so it survives even if
+# this shell is killed (-9) or wedged. Covers the window where a quiesce step
+# sleeps and the stock kernel keeps petting the HW WDT (the Trial #2 class of
+# hang). A successful kexec tears down this whole kernel, so the timer vanishes.
+start_deadman() {
+	[ "$DEADMAN_SEC" -gt 0 ] 2>/dev/null || return 0
+	if command -v setsid >/dev/null 2>&1; then
+		setsid sh -c "sleep $DEADMAN_SEC; echo b > /proc/sysrq-trigger 2>/dev/null; reboot -f" </dev/null >/dev/null 2>&1 &
+	else
+		( sleep "$DEADMAN_SEC"; echo b > /proc/sysrq-trigger 2>/dev/null; reboot -f ) </dev/null >/dev/null 2>&1 &
+	fi
+	DEADMAN_PID="$!"
+	log "Armed userspace dead-man (${DEADMAN_SEC}s, pid=$DEADMAN_PID) -> reboot to stock if script wedges."
 }
 
 cmd_status() {
@@ -236,13 +264,44 @@ quiesce_stock_services() {
 	killall cnssdaemon 2>/dev/null || true
 	sleep 1
 
+	# Send PPPoE PADT so the ISP tears the session down now, instead of the
+	# 6.18 side having to time out a stale session on first dial.
+	ifdown wan 2>/dev/null || true
+
 	# Bring down network interfaces cleanly before module teardown
 	for iface in br-lan br-miot eth0 eth1 wifi0 wifi1; do
 		ip link set "$iface" down 2>/dev/null || true
 	done
 
+	# Cleanly shut down the WCSS/Q6 remoteproc so the TEE puts it back to an
+	# OFFLINE state. 6.18's ath12k then PAS-loads it from a known state instead
+	# of fighting a Q6 the stock kernel left running (the main Wi-Fi bring-up
+	# risk across kexec). Log state transitions for post-mortem.
+	for rp in /sys/class/remoteproc/remoteproc*; do
+		[ -e "$rp/state" ] || continue
+		rp_name="$(cat "$rp/name" 2>/dev/null || echo '?')"
+		rp_state="$(cat "$rp/state" 2>/dev/null || echo '?')"
+		log "remoteproc $(basename "$rp") name=$rp_name state=$rp_state -> stop"
+		echo stop > "$rp/state" 2>/dev/null || true
+	done
+
+	# Quiesce the QCN9224 PCIe radios: unbind their driver and remove the
+	# endpoints so no card keeps DMAing into soon-to-be-reused RAM. 6.18
+	# re-enumerates and PERST-resets them on its own.
+	log "PCIe endpoints before teardown: $(lspci 2>/dev/null | tr '\n' ';' || echo 'n/a')"
+	for dev in /sys/bus/pci/devices/*; do
+		[ -e "$dev/remove" ] || continue
+		[ -e "$dev/class" ] || continue
+		# 0x028000 = network controller; only touch wireless endpoints, not the root port
+		case "$(cat "$dev/class" 2>/dev/null)" in
+			0x0280*) log "removing PCIe wifi endpoint $(basename "$dev")"; echo 1 > "$dev/remove" 2>/dev/null || true ;;
+		esac
+	done
+	sleep 1
+
 	if [ "$SKIP_RMMOD" = "1" ]; then
 		log "Skipping NSS/Wi-Fi rmmod (--no-rmmod active)."
+		log "lsmod after quiesce: $(lsmod 2>/dev/null | awk 'NR>1{print $1}' | tr '\n' ' ')"
 		return 0
 	fi
 
@@ -256,8 +315,15 @@ quiesce_stock_services() {
 		qca_nss_ppe_vxlanmgr qca_nss_ppe_rule qca_nss_ppe_ds \
 		qca_nss_ppe qca_nss_dp qca_ssdk
 	do
-		rmmod "$mod" 2>/dev/null || true
+		if lsmod 2>/dev/null | grep -q "^$mod "; then
+			if rmmod "$mod" 2>/dev/null; then
+				log "rmmod $mod: ok"
+			else
+				log "rmmod $mod: FAILED (still resident)"
+			fi
+		fi
 	done
+	log "lsmod after quiesce: $(lsmod 2>/dev/null | awk 'NR>1{print $1}' | tr '\n' ' ')"
 }
 
 cmd_boot_once() {
@@ -296,6 +362,11 @@ cmd_boot_once() {
 			--cmdline "$CMDLINE_DEFAULT" --dry-run || return 1
 	fi
 
+	# Verify the stage-2 DTB still reserves every stock firmware/TZ no-map region
+	# (TEE survives kexec; an unreserved region = fault/corruption on 6.18).
+	"$loader" --kernel "$KERNEL_RAW" --dtb "$DTB_FILE" \
+		--cmdline "$CMDLINE_DEFAULT" --check-reserved || return 1
+
 	if ! lsmod | grep -q '^rd08_kexec '; then
 		insmod "$ko" || return 1
 	fi
@@ -306,14 +377,24 @@ cmd_boot_once() {
 		echo "manual-trial $(date +%s)" > "$TRIAL_FLAG"
 	fi
 
-	# Phase 2: Preflight passed; set EXIT trap before quiesce, then quiesce, then arm watchdog right before kexec
+	# Phase 2: Preflight passed; arm traps + userspace dead-man BEFORE quiesce,
+	# then quiesce, then arm watchdog right before kexec. Trap signals too, not
+	# just EXIT, so a HUP/TERM during quiesce still rolls back to stock.
 	QUIESCED=1
-	trap on_exit_check EXIT
+	trap on_exit_check EXIT HUP INT TERM PIPE
+	start_deadman
 	led_orange_fast_blink
 	quiesce_stock_services
 	arm_procd_watchdog
 
-	log "Executing kexec (watchdog rollback=${WDT_SEC}s, opts='${EXTRA_LOAD_ARGS:-none}')..."
+	# Flush the shared UBIFS before the jump so a warm WDT reset leaves minimal
+	# dirty state for stock 5.4. We deliberately do NOT remount the volume
+	# read-only: the flight log ($LAST_BOOT_LOG) must stay writable through the
+	# EXEC ioctl so a hang is still captured. UBIFS is power-cut tolerant, so a
+	# post-sync warm reset is safe to re-mount under stock.
+	sync
+
+	log "Executing kexec (watchdog rollback=${WDT_SEC}s, deadman=${DEADMAN_SEC}s, opts='${EXTRA_LOAD_ARGS:-none}')..."
 	sync
 	if [ -f "$INITRD_FILE" ]; then
 		# shellcheck disable=SC2086

@@ -26,4 +26,13 @@ int fdt_get_chosen_prop(const uint8_t *dtb, size_t len,
                         const char *prop_name,
                         const uint8_t **out_data, uint32_t *out_len);
 
+/*
+ * Collect reserved physical regions from an FDT: the /memreserve map plus the
+ * reg entries of every direct child of /reserved-memory. Fills starts[]/sizes[]
+ * (up to max entries) and sets *out_n. Returns 0 on success (even if 0 regions),
+ * negative errno if the header is malformed.
+ */
+int fdt_collect_reserved(const uint8_t *dtb, size_t len,
+                         uint64_t *starts, uint64_t *sizes, size_t max, size_t *out_n);
+
 #endif /* FDT_PATCH_H */

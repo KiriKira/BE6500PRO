@@ -1,0 +1,117 @@
+# RD08 kexec 方案 Review 结论与修复记录
+
+> 本文是对"原厂签名 5.4.213 → ImmortalWrt 6.18 内存热引导"整套方案的独立 review 结论，以及据此落地的修复。
+> 证据（原厂 U-Boot 逆向、FDT reserved-memory 等客观事实）见 [UBOOT_REVERSE_ENGINEERING.md](UBOOT_REVERSE_ENGINEERING.md)。
+> 本文的风险判断与修复是 reviewer 的推论，不是原厂事实。
+
+---
+
+## 0. 与 PR #1 的关系
+
+PR #1 提供了一次独立逆向取证。按"只采纳证据、不采纳推论"的原则处理：
+
+- **已采纳（证据）**：原厂 U-Boot 分区/命令表/`do_bootmiwifi` 控制流/内核镜像结构/secure boot 熔丝状态，以及原厂 FDT 的 14 项 `reserved-memory`、`/memreserve`、`/proc/iomem`、`psci method=smc`。全部并入 `UBOOT_REVERSE_ENGINEERING.md`。
+- **未采纳（推论）**：PR #1 的 `KEXEC_RISK_FROM_REVERSE_ENGINEERING.md` 整篇风险推导，以及 U-Boot 文档原 §7「对本仓库路线的含义」。风险判断改以本文为准（结论有重合，但依据与编号独立）。
+
+---
+
+## 1. Wi-Fi 可行性（第一优先级，go/no-go）
+
+**结论：暂无证据表明 Wi-Fi 是硬堵。** 依据（基于 VIKINGYFY/immortalwrt 6.18 源码树核实）：
+
+1. 同款 SoC + 射频拓扑（IPQ5322 内置 WCSS + QCN9224 PCIe，经 WSI/MLO）在该树上已被 `gl-be6500`（Flint 3）与 `xiaomi_be6500`（非 Pro）支持，带完整 `wifi0`+`wifi1` 节点与 caldata 提取。
+2. 6.18 的 `q6_region@0x4a900000` 与原厂 `wcnss@0x4a900000` 基址一致 → TZ 对同一签名 Q6 固件在同一地址的 PAS 认证应当通过。
+3. QCN9224 走 PCIe MHI 自带固件下载（不经 TZ），由 6.18 的 PCIe 驱动 PERST 复位，恢复路径自洽。
+
+**kexec 特有风险与本仓库缓解**：
+- Q6 在原厂已启动后被 6.18 重新 PAS 拉起 → 本次已在 stage-1 `quiesce` 里加入 `echo stop > /sys/class/remoteproc/*/state` 做干净 PAS shutdown，让 6.18 从 offline 状态拉起。
+- QCN9224 残留 DMA / 未复位 → stage-1 已 `echo 1 > /sys/bus/pci/devices/<wifi>/remove` 干净移除端点。
+
+**仍需原厂固件/源码确认的 5 项**（已在 PR #1 以 `@hermes` 请求拉取）：
+1. 原厂 DTB 的 wifi/pcie 节点：QCN9224 接 pcie0/pcie1、PERST/wake GPIO，以及**是一块还是两块** QCN9224（原厂保留了 `qcn9224_pcie0` + `qcn9224_pcie1` 两个 50 MB 区；6.18 common-wifi.dtsi 只接一个 PCIe 射频，若是两块则需补 `pcie0`+`wifi2`）。
+2. 原厂 `0:art` 校准数据偏移（内置 cal-ahb 与 QCN9274 cal-pci）。
+3. 原厂 `board-2.bin`/BDF 与 RD08 实际 `qcom,board-id`（现仓库 `wifi1` board-id=2 抄自参考板，`gl-be6500` 用 21，存疑）。
+4. 原厂 ath12k 固件版本（IPQ5332/hw1.0 + QCN9274/hw2.0）与 6.18 的 ABI 兼容性。
+5. 原厂 `/sys/class/remoteproc/*` 列表，确认 Q6/WCSS 可被干净 stop。
+
+---
+
+## 2. P0（上机前必须修）—— 已落地
+
+### P0-1 trampoline 缓存顺序（对应 PR 的 R8 / 旧 review R1）
+`kmod/arm64_trampoline.S`：原来只在**拷贝之后**对目标区做 `dc civac`。若 L1/L2 残留指向 `0x58000000+` 的脏行，`civac` 会把旧数据写回、覆盖刚拷入的新内核。
+修复：拷贝**之前**先 `dc ivac` 作废目标区（即使被 hypervisor 升级成 civac 也安全，因为 clean 发生在拷贝前）；拷贝之后改为 `dc ivac`（只作废、绝不回写），杜绝任何把脏数据写回覆盖新内核的路径。trace 页仍用 `civac`（需要 clean 到 DRAM 以跨复位保留）。反汇编已确认：pre-copy ivac → copy → post-copy ivac。
+
+### P0-2 硬件 WDT 回滚兜底
+`kmod/rd08_kexec.c`：
+- WDT 现在对**任何真实 EXEC 强制武装**（不再看 `PING_WDT` 标志），武装失败直接中止，避免"忘了带标志就无兜底地跳"。
+- `scripts/kexec-safe-boot.sh`：`quiesce` 前经 `setsid` 启动独立 **userspace dead-man**（`sleep N; sysrq b; reboot -f`）。它覆盖最棘手的一类挂死——某驱动 `.shutdown` 睡死、调度器仍在跑、原厂内核的 watchdog worker 继续喂狗导致 HW WDT 永不咬——此时 dead-man 进程仍会被调度并强制复位回原厂。
+- 信号 trap 从仅 `EXIT` 扩到 `EXIT HUP INT TERM PIPE`。
+
+### P0-3 stage-2 reserved-memory 缺失
+`openwrt/dts/ipq5322-xiaomi-be6500-pro.dts`：主线 6.18 SoC dtsi 已保留 `0x49b00000-0x4d900000`（tzapp/bootloader/sbl/tz/smem/q6），但 stock 的 MLO 池与两块 QCN9224 carveout（`0x4db00000-0x55000000`）、`dma_pool1`（`0x7f700000+`）在 6.18 仍是普通 RAM。已补 `no-map`：
+- `rsvd_mlo_qcn9224@4db00000`（0x7500000）
+- `rsvd_dma_pool1@7f700000`（0x900000）
+- `kexec_trace_low@57f00000`（飞行黑匣子页，防 6.18 启动后崩溃前覆写）
+
+并新增**自动化比对**：`tools/fdt_patch.c` 增 `fdt_collect_reserved()`（解析 `/memreserve` + `/reserved-memory`），`rd08-kexec-load` 增 `--check-reserved` 模式与 `--exec` 内置校验，对照一张原厂 no-map 必保表（`g_required_reserved[]`，源自原厂 FDT 证据）。`kexec-safe-boot.sh` 预检会调用它；任一区未保护即拒绝引导。测试见 `tests/test_reserved_check.py`。
+
+### P0-4 DMA 静默（对应 PR 的 R3）
+- `kmod/rd08_kexec.c`：`device_shutdown()` 前把 `kexec_in_progress`（kallsyms 解析）置 1，使原厂 `pci_device_shutdown()` 清各 PCIe 端点的 Bus Master（否则 QCN9274/9224 的 DMA 不会被清）。
+- `device_shutdown` 符号缺失且未显式 `--skip-dev-shutdown` 时**拒绝引导**（原来静默跳过）。
+- `scripts/kexec-safe-boot.sh`：`quiesce` 增加 remoteproc stop、PCIe wifi 端点 remove、`lsmod`/`rmmod`/`lspci` 结果写入 `last_boot.log`（原来全部 `2>/dev/null` 吞掉）。
+
+### P0-5 可诊断性
+- 飞行黑匣子页 `0x57f00000` 现已在 6.18 DTS 标记 `no-map`，使 6.18 启动后崩溃也不会覆写它。
+- （权衡）未新增 WDT 自检 ioctl：要让它真实验证"bite 能复位回原厂"，必须与真实 kexec 一样离线全部副核并关中断，否则原厂 watchdog worker 仍会喂狗，复杂度近乎一次 mini-kexec。改为依赖"强制 WDT + dead-man + 金丝雀首跳"，并建议首次真机先只读验证黑匣子跨复位（见 §4）。
+
+### P0-6 ramoops 压缩记录
+`scripts/kexec-safe-boot.sh` 与 loader 默认 cmdline 加 `pstore.compress=none`，使 6.18 的 oops/panic 记录保持明文、`ramoops-dump` 可直接读（避免给静态 musl 工具引入 zlib 依赖）。
+
+### P0-7 cmdline 兜底参数
+加 `panic=5 oops=panic pstore.compress=none watchdog.open_timeout=120`。其中 `watchdog.open_timeout` 关键：6.18 发现 HW WDT 在跑后，没有用户态持有者时内核会一直代喂；绑定 120s 让 preinit/procd 卡死也能回滚而非永久挂起。
+
+---
+
+## 3. P1 —— 已落地
+
+- `alloc_safe_page`：被拒页改为挂**持久拒绝列表**（RESET 时统一释放），消除原来每次成功就归还、下次又拿回同一坏页的 O(n²) 与伪 ENOMEM。
+- 要求 `SET_BOOT` 先于 `ADD_SEGMENT`（否则第一个 segment 会错误地把 `min_dst_pa` 锚到自身）。
+- `SET_SYMS` 不再用 0 覆盖内核态已解析的符号。
+- `/dev/rd08_kexec` 独占打开（手写 LL/SC 原子，避免引入 `__aarch64_swp4_sync` 等外部符号）。
+- EXEC 入口自检：MPIDR==0、`__cpu_online_mask` 仅 CPU0 在线、`MAIR_EL1` AttrIndx4==0xff（idmap 用）。
+- `host/rd08-bringup.py`：boot-once 超时 150s→300s；`tarfile.extractall` 改为 `safe_extractall`（3.12 用 `filter="data"`，旧版手工防目录穿越/软链逃逸）。
+- overlay preinit：按**卷名 `data`** 查找 UBI 卷（不再盲取 `_0`，避免误挂原厂加密容器卷），找不到才回退 `_0`。
+- healthcheck：isolated 模式下 `/mnt/other_vol` 未挂载即判为失败并回滚（原来静默停在半残 6.18）。
+- `ifdown wan`（发 PPPoE PADT）、跳转前 `sync`。
+
+---
+
+## 4. 建议的上机顺序（成本从低到高）
+
+1. 修完后先跑 `make test`（已全绿）与真机 `kmod-dry-run`（校验 WDT MMIO 映射与黑匣子线性映射）。
+2. 真机只读验证：`boot-once` 前先确认黑匣子能跨一次普通热重启保留（排除 `0x57f00000`/ramoops 被原厂启动覆写的疑虑）。
+3. **金丝雀首跳**：首个 6.18 镜像不带 ath12k/PPE，preinit 写标记即 `reboot`，先验证 kexec 路径 + WDT 回滚本身。
+4. 金丝雀通过后，再带 Wi-Fi，`boot-once --timeout 300`，用 `dump-log` 看黑匣子 + ramoops + preinit/diag。
+
+---
+
+## 5. 已知限制 / 后续项
+
+- Wi-Fi 的 5 项原厂参数确认（见 §1）未完成，已 `@hermes` 请求；**这是 go/no-go 的决定因素**。
+- WDT 自检 ioctl、`ramoops-dump` 的 zlib 解压、host SSH host-key 固定（防 MITM）、CI pin ImmortalWrt commit 与工具链 SHA256 —— 均为后续项，本轮未做。
+- 飞行黑匣子写的是 `0x57f00000` 这块原厂运行时的活页；跳转前写它属于拆除前动作，低风险，但"更干净"的做法是改为分配页 + `/memreserve`，列为后续改进。
+
+---
+
+## 6. R1–R7（原 `TECHNICAL_REVIEW.md` 清单）答复
+
+| 项 | 结论 |
+|---|---|
+| R1 | trampoline 缓存顺序**确为 bug**，已修（§P0-1） |
+| R2 | idmap 用 AttrIndx4（MAIR 0xff，Normal WB），切换序列正确；另加运行时 MAIR 断言 |
+| R3 | 原区分不了"卡在 device_shutdown"与"被 R1 踩坏"；修完 P0-1/2 后可区分。不建议把 `--skip-dev-shutdown` 当常规路径 |
+| R4 | 30s 够用（6.18 `QCOM_WDT=y` 自动接管喂狗）；真正风险是喂狗方永不停，已用 `watchdog.open_timeout` + dead-man 兜底 |
+| R5 | reserved-memory **确有缺失**，已补 no-map + `--check-reserved` 自动比对（§P0-3） |
+| R6 | UBIFS 跨版本风险低（格式版本 5、沿用 superblock 压缩器、断电容忍）；跳转前 `sync`，不强制 remount-ro（黑匣子日志需保持可写） |
+| R7 | `SW_TTBR0_PAN` 包装器无竞态，与上游一致 |
