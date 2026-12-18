@@ -201,6 +201,135 @@ static inline uint64_t arm64_read_mpidr_el1(void)
 	return val;
 }
 
+static inline uint64_t arm64_read_sp_el0(void)
+{
+	uint64_t val;
+	__asm__ volatile("mrs %0, sp_el0" : "=r"(val));
+	return val;
+}
+
+/*
+ * Stock Linux 5.4.213 on IPQ5322 (Cortex-A53) enables CONFIG_ARM64_SW_TTBR0_PAN=y:
+ * EL0->EL1 entry parks TTBR0_EL1 at reserved_ttbr0 ((ttbr1_el1 & ~ASID) - 0x1000).
+ * Wrap __arch_copy_{from,to}_user with exact current->thread_info.ttbr0 ([sp_el0+16])
+ * swap verified against live /lib/modules/5.4.213/x_tables.ko.
+ */
+static inline void arm64_uaccess_ttbr0_enable(void)
+{
+	uint64_t flags, user_ttbr0, ttbr1, asid;
+
+	__asm__ volatile(
+		"mrs %0, daif\n"
+		"msr daifset, #0x2\n"
+		"mrs %1, sp_el0\n"
+		"ldr %1, [%1, #16]\n"
+		"mrs %2, ttbr1_el1\n"
+		"and %2, %2, #0x0000ffffffffffff\n"
+		"and %3, %1, #0xffff000000000000\n"
+		"orr %2, %2, %3\n"
+		"msr ttbr1_el1, %2\n"
+		"isb\n"
+		"msr ttbr0_el1, %1\n"
+		"isb\n"
+		"msr daif, %0\n"
+		: "=&r"(flags), "=&r"(user_ttbr0), "=&r"(ttbr1), "=&r"(asid)
+		:
+		: "memory");
+}
+
+static inline void arm64_uaccess_ttbr0_disable(void)
+{
+	uint64_t flags, ttbr1, res_ttbr0;
+
+	__asm__ volatile(
+		"mrs %0, daif\n"
+		"msr daifset, #0x2\n"
+		"mrs %1, ttbr1_el1\n"
+		"and %1, %1, #0x0000ffffffffffff\n"
+		"sub %2, %1, #0x1, lsl #12\n"
+		"msr ttbr0_el1, %2\n"
+		"isb\n"
+		"msr ttbr1_el1, %1\n"
+		"isb\n"
+		"msr daif, %0\n"
+		: "=&r"(flags), "=&r"(ttbr1), "=&r"(res_ttbr0)
+		:
+		: "memory");
+}
+
+static inline int mi54_access_ok(const void *uptr, unsigned long n)
+{
+	uint64_t addr = (uint64_t)(uintptr_t)uptr;
+	uint64_t limit = *(const volatile uint64_t *)(uintptr_t)(arm64_read_sp_el0() + 8ULL);
+	uint64_t end;
+
+	if (n == 0)
+		return 1;
+	end = addr + (uint64_t)n;
+	if (end < addr)
+		return 0;
+	return end <= limit;
+}
+
+static inline int mi54_uaccess_begin(void)
+{
+	uint64_t ttbr1_pa = arm64_read_ttbr1_el1() & 0x0000ffffffffffffULL;
+	uint64_t ttbr0_pa = arm64_read_ttbr0_el1() & 0x0000ffffffffffffULL;
+	uint64_t res_ttbr0;
+	uint64_t user_ttbr0;
+	uint64_t pgd_pa;
+
+	if (ttbr1_pa < 0x1000ULL)
+		return -EFAULT;
+	res_ttbr0 = ttbr1_pa - 0x1000ULL;
+	if (ttbr0_pa != res_ttbr0)
+		return 0;
+
+	user_ttbr0 = *(const volatile uint64_t *)(uintptr_t)(arm64_read_sp_el0() + 16ULL);
+	pgd_pa = user_ttbr0 & 0x0000ffffffffffffULL;
+	if (pgd_pa < RD08_RAM_BASE || pgd_pa >= RD08_RAM_END || pgd_pa == res_ttbr0)
+		return -EFAULT;
+
+	arm64_uaccess_ttbr0_enable();
+	return 1;
+}
+
+static inline unsigned long mi54_copy_from_user(void *to, const void *from, unsigned long n)
+{
+	unsigned long rem;
+	int pan_sw;
+
+	if (n == 0)
+		return 0;
+	if (!mi54_access_ok(from, n))
+		return n;
+	pan_sw = mi54_uaccess_begin();
+	if (pan_sw < 0)
+		return n;
+	rem = __arch_copy_from_user(to, from, n);
+	if (pan_sw > 0)
+		arm64_uaccess_ttbr0_disable();
+	return rem;
+}
+
+static inline unsigned long mi54_copy_to_user(void *to, const void *from, unsigned long n)
+{
+	unsigned long rem;
+	int pan_sw;
+
+	if (n == 0)
+		return 0;
+	if (!mi54_access_ok(to, n))
+		return n;
+	pan_sw = mi54_uaccess_begin();
+	if (pan_sw < 0)
+		return n;
+	rem = __arch_copy_to_user(to, from, n);
+	if (pan_sw > 0)
+		arm64_uaccess_ttbr0_disable();
+	return rem;
+}
+
 /*
  * Hardware EL1 VA->PA translation using AT S1E1R + PAR_EL1.
  * Returns 0 on translation fault; otherwise returns physical address.

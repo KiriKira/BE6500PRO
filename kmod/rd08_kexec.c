@@ -278,7 +278,7 @@ static int handle_add_segment(const struct rd08_kexec_segment *seg)
 
 		if (chunk < PAGE_SIZE)
 			memset(pg, 0, PAGE_SIZE);
-		if (__arch_copy_from_user(pg, (const void *)(uintptr_t)(seg->user_buf + off), (unsigned long)chunk) != 0) {
+		if (mi54_copy_from_user(pg, (const void *)(uintptr_t)(seg->user_buf + off), (unsigned long)chunk) != 0) {
 			free_pages((unsigned long)(uintptr_t)pg, 0);
 			return -EFAULT;
 		}
@@ -569,7 +569,7 @@ static int handle_read_diag(const struct rd08_kexec_read_diag *req)
 		va = (const void *)(uintptr_t)(cur_pa + lin_off);
 		if (arm64_va_to_pa_hw(va) != cur_pa)
 			return -EFAULT;
-		if (__arch_copy_to_user((void *)(uintptr_t)(req->user_buf + off), va, (unsigned long)chunk) != 0)
+		if (mi54_copy_to_user((void *)(uintptr_t)(req->user_buf + off), va, (unsigned long)chunk) != 0)
 			return -EFAULT;
 		off += chunk;
 	}
@@ -602,7 +602,7 @@ static long kexec_dev_ioctl(void *file, unsigned int cmd, unsigned long arg)
 
 	case RD08_KEXEC_IOC_SET_SYMS: {
 		struct rd08_kexec_syms syms;
-		if (__arch_copy_from_user(&syms, (const void *)(uintptr_t)arg, sizeof(syms)) != 0)
+		if (mi54_copy_from_user(&syms, (const void *)(uintptr_t)arg, sizeof(syms)) != 0)
 			return -EFAULT;
 		g_kexec.syms = syms;
 		g_kexec.syms_set = 1;
@@ -611,14 +611,14 @@ static long kexec_dev_ioctl(void *file, unsigned int cmd, unsigned long arg)
 
 	case RD08_KEXEC_IOC_ADD_SEGMENT: {
 		struct rd08_kexec_segment seg;
-		if (__arch_copy_from_user(&seg, (const void *)(uintptr_t)arg, sizeof(seg)) != 0)
+		if (mi54_copy_from_user(&seg, (const void *)(uintptr_t)arg, sizeof(seg)) != 0)
 			return -EFAULT;
 		return handle_add_segment(&seg);
 	}
 
 	case RD08_KEXEC_IOC_SET_BOOT: {
 		struct rd08_kexec_boot boot;
-		if (__arch_copy_from_user(&boot, (const void *)(uintptr_t)arg, sizeof(boot)) != 0)
+		if (mi54_copy_from_user(&boot, (const void *)(uintptr_t)arg, sizeof(boot)) != 0)
 			return -EFAULT;
 		if (!is_safe_dst_range(boot.entry_pa, PAGE_SIZE) ||
 		    !is_safe_dst_range(boot.dtb_pa, PAGE_SIZE))
@@ -635,7 +635,7 @@ static long kexec_dev_ioctl(void *file, unsigned int cmd, unsigned long arg)
 		st.nr_pages = g_kexec.nr_pages;
 		st.current_el = (uint32_t)((arm64_read_sysreg_currentel() >> 2) & 3ULL);
 		st.wdt_armed = (g_kexec.boot.flags & RD08_BOOT_FLAG_PING_WDT) ? 1U : 0U;
-		if (__arch_copy_to_user((void *)(uintptr_t)arg, &st, sizeof(st)) != 0)
+		if (mi54_copy_to_user((void *)(uintptr_t)arg, &st, sizeof(st)) != 0)
 			return -EFAULT;
 		return 0;
 	}
@@ -645,7 +645,7 @@ static long kexec_dev_ioctl(void *file, unsigned int cmd, unsigned long arg)
 
 	case RD08_KEXEC_IOC_READ_DIAG: {
 		struct rd08_kexec_read_diag req;
-		if (__arch_copy_from_user(&req, (const void *)(uintptr_t)arg, sizeof(req)) != 0)
+		if (mi54_copy_from_user(&req, (const void *)(uintptr_t)arg, sizeof(req)) != 0)
 			return -EFAULT;
 		return handle_read_diag(&req);
 	}
