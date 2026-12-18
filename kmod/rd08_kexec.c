@@ -311,7 +311,7 @@ static void *map_kpss_watchdog(void)
 		(1ULL << 0) | (1ULL << 1) | (1ULL << 2) | (3ULL << 8) |
 		(1ULL << 10) | (1ULL << 51) | (1ULL << 53) | (1ULL << 54);
 
-	if (!(g_kexec.boot.flags & RD08_BOOT_FLAG_PING_WDT))
+	if (!(g_kexec.boot.flags & (RD08_BOOT_FLAG_PING_WDT | RD08_BOOT_FLAG_DRY_RUN)))
 		return NULL;
 	if (!g_kexec.syms.__ioremap)
 		return NULL;
@@ -319,14 +319,59 @@ static void *map_kpss_watchdog(void)
 	return ((ioremap_fn)(uintptr_t)g_kexec.syms.__ioremap)(RD08_WDT_PHYS_BASE, PAGE_SIZE, prot_dev_ngnre);
 }
 
-static void ping_kpss_watchdog_mapped(void *wdt_base)
+static void unmap_kpss_watchdog(void *wdt_base)
 {
+	if (wdt_base && g_kexec.syms.iounmap)
+		((void (*)(void *))(uintptr_t)g_kexec.syms.iounmap)(wdt_base);
+}
+
+static void read_kpss_watchdog_regs(void *wdt_base, uint32_t *en, uint32_t *sts, uint32_t *bark, uint32_t *bite)
+{
+	volatile uint32_t *reg_en   = (volatile uint32_t *)((uint8_t *)wdt_base + RD08_WDT_REG_EN);
+	volatile uint32_t *reg_sts  = (volatile uint32_t *)((uint8_t *)wdt_base + RD08_WDT_REG_STS);
+	volatile uint32_t *reg_bark = (volatile uint32_t *)((uint8_t *)wdt_base + RD08_WDT_REG_BARK);
+	volatile uint32_t *reg_bite = (volatile uint32_t *)((uint8_t *)wdt_base + RD08_WDT_REG_BITE);
+
+	*en = *reg_en;
+	*sts = *reg_sts;
+	*bark = *reg_bark;
+	*bite = *reg_bite;
+}
+
+static uint32_t arm_kpss_watchdog_mapped(void *wdt_base, uint32_t en_val, uint32_t bark_ticks, uint32_t bite_ticks)
+{
+	volatile uint32_t *reg_rst  = (volatile uint32_t *)((uint8_t *)wdt_base + RD08_WDT_REG_RST);
+	volatile uint32_t *reg_en   = (volatile uint32_t *)((uint8_t *)wdt_base + RD08_WDT_REG_EN);
+	volatile uint32_t *reg_bark = (volatile uint32_t *)((uint8_t *)wdt_base + RD08_WDT_REG_BARK);
+	volatile uint32_t *reg_bite = (volatile uint32_t *)((uint8_t *)wdt_base + RD08_WDT_REG_BITE);
+
 	if (!wdt_base)
-		return;
-	if (*(volatile uint32_t *)((uint8_t *)wdt_base + RD08_WDT_REG_EN) & 1U) {
-		*(volatile uint32_t *)((uint8_t *)wdt_base + RD08_WDT_REG_RST) = 1U;
-		dsb_sy();
+		return 0U;
+
+	if (bite_ticks == 0U) {
+		uint32_t sec = g_kexec.boot.wdt_timeout_sec;
+		if (sec < 10U)
+			sec = 10U;
+		if (sec > 30U)
+			sec = 30U;
+		bark_ticks = (sec - 1U) * 32768U;
+		bite_ticks = sec * 32768U;
 	}
+
+	en_val |= 1U;
+
+	*reg_en = 0U;
+	dsb_sy();
+	*reg_rst = 1U;
+	*reg_bark = bark_ticks;
+	*reg_bite = bite_ticks;
+	dsb_sy();
+	*reg_en = en_val;
+	dsb_sy();
+	*reg_rst = 1U;
+	dsb_sy();
+
+	return *reg_en;
 }
 
 static void trace_update(struct rd08_kexec_trace *tr, uint32_t stage)
@@ -440,6 +485,19 @@ static long handle_exec(void)
 
 	if (g_kexec.boot.flags & RD08_BOOT_FLAG_DRY_RUN) {
 		int trace_ok;
+		uint32_t en = 0, sts = 0, bark = 0, bite = 0;
+
+		wdt_base = map_kpss_watchdog();
+		if (wdt_base) {
+			read_kpss_watchdog_regs(wdt_base, &en, &sts, &bark, &bite);
+			printk(KERN_INFO "rd08_kexec: dry-run WDT regs base=%p EN=0x%x STS=0x%x BARK=0x%x BITE=0x%x\n",
+			       wdt_base, en, sts, bark, bite);
+			unmap_kpss_watchdog(wdt_base);
+		} else {
+			printk(KERN_WARNING "rd08_kexec: dry-run WDT ioremap failed (sym=0x%llx)\n",
+			       (unsigned long long)g_kexec.syms.__ioremap);
+		}
+
 		lin_off = (uint64_t)(uintptr_t)tramp_va - tramp_pa;
 		trace_ok = (arm64_va_to_pa_hw((const void *)(uintptr_t)(RD08_TRACE_LOW_PHYS_ADDR + lin_off)) == RD08_TRACE_LOW_PHYS_ADDR);
 		printk(KERN_INFO "rd08_kexec: dry-run flight-recorder linear-map check pa=0x%llx ok=%d\n",
@@ -448,6 +506,31 @@ static long handle_exec(void)
 		free_pages((unsigned long)(uintptr_t)pgd_va, 0);
 		free_pages((unsigned long)(uintptr_t)pmd_va, 0);
 		return 0;
+	}
+
+	/* Hard hardware-WDT interlock BEFORE touching device_shutdown() or flight recorder */
+	uint32_t orig_en = 0, orig_sts = 0, orig_bark = 0, orig_bite = 0;
+	if (g_kexec.boot.flags & RD08_BOOT_FLAG_PING_WDT) {
+		uint32_t en_after;
+
+		wdt_base = map_kpss_watchdog();
+		if (!wdt_base) {
+			printk(KERN_ERR "rd08_kexec: aborting exec because KPSS WDT ioremap failed\n");
+			free_pages((unsigned long)(uintptr_t)tramp_va, 0);
+			free_pages((unsigned long)(uintptr_t)pgd_va, 0);
+			free_pages((unsigned long)(uintptr_t)pmd_va, 0);
+			return -ENODEV;
+		}
+		read_kpss_watchdog_regs(wdt_base, &orig_en, &orig_sts, &orig_bark, &orig_bite);
+		en_after = arm_kpss_watchdog_mapped(wdt_base, orig_en, orig_bark, orig_bite);
+		if (!(en_after & 1U)) {
+			printk(KERN_ERR "rd08_kexec: aborting exec because KPSS WDT failed to arm (EN=0x%x)\n", en_after);
+			unmap_kpss_watchdog(wdt_base);
+			free_pages((unsigned long)(uintptr_t)tramp_va, 0);
+			free_pages((unsigned long)(uintptr_t)pgd_va, 0);
+			free_pages((unsigned long)(uintptr_t)pmd_va, 0);
+			return -EIO;
+		}
 	}
 
 	/* Map low-RAM Flight Recorder (below entry_pa) via linear offset validated against hardware AT S1E1R */
@@ -471,9 +554,6 @@ static long handle_exec(void)
 		trace_update(tr, RD08_STAGE_EXEC_ENTER);
 	}
 
-	/* Map watchdog MMIO before device_shutdown() / syscore_shutdown() */
-	wdt_base = map_kpss_watchdog();
-
 	if (!(g_kexec.boot.flags & RD08_BOOT_FLAG_SKIP_DEV_SHUTDOWN) && g_kexec.syms.device_shutdown) {
 		trace_update(tr, RD08_STAGE_DEV_SHUTDOWN);
 		((void (*)(void))(uintptr_t)g_kexec.syms.device_shutdown)();
@@ -484,8 +564,9 @@ static long handle_exec(void)
 		((void (*)(void))(uintptr_t)g_kexec.syms.syscore_shutdown)();
 	}
 
-	/* Ensure hardware rollback watchdog gets a fresh full timeout before we jump */
-	ping_kpss_watchdog_mapped(wdt_base);
+	/* Re-arm KPSS WDT unconditionally even if device_shutdown() stopped qcom_wdt */
+	if (wdt_base)
+		(void)arm_kpss_watchdog_mapped(wdt_base, orig_en, orig_bark, orig_bite);
 
 	/* Mask all interrupts & disable GIC CPU interface */
 	__asm__ volatile("msr daifset, #0xf" : : : "memory");

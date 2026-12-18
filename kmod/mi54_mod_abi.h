@@ -43,6 +43,7 @@ typedef uint32_t      gfp_t;
 
 #define MISC_DYNAMIC_MINOR 255
 
+#define EIO    5
 #define EINVAL 22
 #define ENOMEM 12
 #define EBUSY  16

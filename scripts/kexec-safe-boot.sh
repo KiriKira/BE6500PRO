@@ -69,12 +69,15 @@ mesh_button_pressed() {
 }
 
 arm_procd_watchdog() {
-	if [ "$WDT_SEC" -le 0 ] 2>/dev/null; then
+	local eff_wdt="$WDT_SEC"
+	if [ "$eff_wdt" -le 0 ] 2>/dev/null; then
 		return 0
 	fi
+	if [ "$eff_wdt" -gt 30 ] 2>/dev/null; then
+		eff_wdt=30
+	fi
 	if command -v ubus >/dev/null 2>&1; then
-		ubus call system watchdog "{\"timeout\": $WDT_SEC, \"frequency\": 5, \"magicclose\": false}" >/dev/null 2>&1 || true
-		ubus call system watchdog '{"stop": true}' >/dev/null 2>&1 || true
+		ubus call system watchdog "{\"timeout\": $eff_wdt, \"frequency\": 5, \"magicclose\": false}" >/dev/null 2>&1 || true
 	fi
 }
 
