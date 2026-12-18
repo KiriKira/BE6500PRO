@@ -21,5 +21,7 @@ correct, but the QCN9224 falls back to `gl-be6500`'s board-id 21 / the ddwrt
 `board-2.bin` reference entry, which is **not** RD08's own board-id 2
 calibration — replace it with `bdwlan.b0002` as soon as it is available.
 
-These blobs are vendor firmware and are intentionally not committed; place
-them locally before building, or let the fallback run for a first bring-up.
+These two blobs are now committed in this directory (extracted read-only from
+a stock 5.4.213 device, byte-verified against the stock BDFs — checksums and
+provenance in `README.blobs.md`), so the exact-calibration path is the default
+and the gl-be6500 fallback is only a safety net.

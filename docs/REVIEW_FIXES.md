@@ -43,7 +43,7 @@ PR #1 提供了一次独立逆向取证。按"只采纳证据、不采纳推论"
 剩余项（均非"永远点不亮"）：
 - **（上机验证）** Q6/WCSS 在 kexec 后的 PAS 重新认证 —— 缓解：quiesce 先 `echo stop` 让三个 remoteproc 干净下线。
 - **（上机验证）** QCN9224 / PCIe RC 在 stage-2 的重新 probe（PERST GPIO47）—— 缓解：quiesce 先 `remove` 端点，6.18 qcom-pcie 驱动 probe 时重跑控制器初始化并拉 PERST。
-- **（编译期，已请 hermes 拉二进制 blob）** 权威板数据：`bdwlan.b12`（内置 0x12，63,488 B）与 `qcn9224/bdwlan.b0002`（QCN 0x2，100,352 B）。用于生成 RD08 自己的 `ipq-wifi-xiaomi_be6500-pro`，而不是拷 gl-be6500（QCN board-id 21）或非 Pro（ipq5312）的板数据。拿到前，`apply-rd08-port.sh` 回退到 gl-be6500 板数据（内置 board-id 18 恰好相同）并对 QCN 的 board-id 差异告警；drop-in 位置见 `openwrt/wifi-board/README.md`。
+- **（编译期，已闭环）** 权威板数据：hermes 已从原厂只读取出 `bdwlan.b12`（内置 0x12，63,488 B）与 `qcn9224/bdwlan.b0002`（QCN 0x2，100,352 B），经 sha256 字节级核对后入库为 `openwrt/wifi-board/board-xiaomi_be6500-pro.{ipq5332,qcn9274}`（校验和/来源见 `README.blobs.md`）。`apply-rd08-port.sh` 默认直接用这组精确校准生成 `ipq-wifi-xiaomi_be6500-pro`；gl-be6500（QCN board-id 21）仅作缺档时的安全网回退并告警。
 
 ---
 
