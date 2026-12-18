@@ -60,16 +60,23 @@ jobs:
           make defconfig
           for sym in \
             CONFIG_TARGET_qualcommbe_ipq53xx_DEVICE_xiaomi_be6500-pro=y \
-            CONFIG_USE_LLVM_HOST=y \
             CONFIG_KERNEL_DEBUG_INFO_BTF=y \
-            CONFIG_PACKAGE_dae=y \
-            CONFIG_PACKAGE_sing-box=y \
-            CONFIG_PACKAGE_firewall4=y; do
+            CONFIG_KERNEL_BPF_EVENTS=y \
+            CONFIG_KERNEL_CGROUP_BPF=y \
+            CONFIG_PACKAGE_firewall4=y \
+            CONFIG_PACKAGE_bpftool-minimal=y \
+            CONFIG_PACKAGE_kmod-tun=y; do
             grep -qx "$sym" .config || {
               echo "ERROR: make defconfig dropped required symbol: $sym" >&2
-              grep -E 'CONFIG_BPF|CONFIG_USE_LLVM|CONFIG_KERNEL_DEBUG_INFO|CONFIG_PACKAGE_dae|CONFIG_PACKAGE_sing-box' .config || true
+              grep -E 'CONFIG_BPF|CONFIG_USE_LLVM|CONFIG_KERNEL_DEBUG_INFO|CONFIG_KERNEL_BPF|CONFIG_KERNEL_CGROUP_BPF|CONFIG_PACKAGE_bpftool|CONFIG_PACKAGE_kmod-tun|CONFIG_PACKAGE_firewall4' .config || true
               exit 1
             }
+          done
+          for unwanted in CONFIG_PACKAGE_dae=y CONFIG_PACKAGE_sing-box=y; do
+            if grep -qx "$unwanted" .config; then
+              echo "ERROR: unexpected proxy package enabled in base config: $unwanted" >&2
+              exit 1
+            fi
           done
 
       - name: Restore OpenWrt download/ccache cache

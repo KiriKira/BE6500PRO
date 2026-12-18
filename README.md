@@ -32,7 +32,7 @@ rd08-kexec-openwrt/
 │   └── kexec-safe-boot.sh              # BusyBox ash 控制脚本 (status/test-abi/test-persist/kmod-dry-run/dry-run/boot-once/auto-boot/dump-log)
 ├── openwrt/
 │   ├── dts/ipq5322-xiaomi-be6500-pro.dts # 1GB RAM + ramoops@7e000000 + GPIO39/37 LED + QCA8386 + ath12k
-│   ├── config/rd08-ebpf.config         # Linux 6.18 BTF/eBPF/CO-RE + firewall4(nftables) + dae + sing-box
+│   ├── config/rd08-ebpf.config         # Linux 6.18 BTF/eBPF/CO-RE + firewall4(nftables) + bpftool/tc-bpf (代理程序由 mi-singbox 等独立投放)
 │   ├── files/                          # 隔离挂载 /mnt/other_vol/openwrt/、健康检查清锁、回退命令
 │   └── scripts/
 │       ├── apply-rd08-port.sh          # 将 RD08 移植打入 VIKINGYFY/immortalwrt (owrt 分支)
