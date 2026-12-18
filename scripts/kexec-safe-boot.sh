@@ -9,7 +9,7 @@ TRIAL_FLAG="$STATE_DIR/kexec_trial"
 AUTO_ENABLED_FLAG="$STATE_DIR/auto_boot_enabled"
 AUTO_DISABLED_FLAG="$STATE_DIR/auto_boot_disabled"
 LAST_BOOT_LOG="$STATE_DIR/last_boot.log"
-WDT_SEC="${WDT_SEC:-90}"
+WDT_SEC="${WDT_SEC:-30}"
 GRACE_SEC="${GRACE_SEC:-20}"
 GPIO_DEBUG_FILE="${GPIO_DEBUG_FILE:-/sys/kernel/debug/gpio}"
 
@@ -126,6 +126,7 @@ cmd_test_persist() {
 	local dumper="$BOOT_DIR/ramoops-dump"
 	local ko="$BOOT_DIR/rd08_kexec.ko"
 	local loaded_here=0
+	local rc_low=0
 	local rc_trace=0
 	local rc_ramoops=0
 
@@ -142,8 +143,11 @@ cmd_test_persist() {
 		return 1
 	fi
 
-	"$dumper" --kexec-dev /dev/rd08_kexec --dump-trace || rc_trace=$?
-	if [ "$rc_trace" -eq 0 ] || [ "$rc_trace" -eq 3 ]; then
+	"$dumper" --kexec-dev /dev/rd08_kexec --addr 0x57f00000 --dump-trace || rc_low=$?
+	if [ "$rc_low" -eq 0 ] || [ "$rc_low" -eq 3 ]; then
+		"$dumper" --kexec-dev /dev/rd08_kexec --dump-trace || rc_trace=$?
+	fi
+	if { [ "$rc_low" -eq 0 ] || [ "$rc_low" -eq 3 ]; } && { [ "$rc_trace" -eq 0 ] || [ "$rc_trace" -eq 3 ]; }; then
 		"$dumper" --kexec-dev /dev/rd08_kexec || rc_ramoops=$?
 	fi
 
@@ -151,8 +155,12 @@ cmd_test_persist() {
 		rmmod rd08_kexec 2>/dev/null || true
 	fi
 
+	if [ "$rc_low" -ne 0 ] && [ "$rc_low" -ne 3 ]; then
+		echo "ERROR: kernel-assisted low trace (0x57f00000) readback failed (rc=$rc_low)" >&2
+		return 1
+	fi
 	if [ "$rc_trace" -ne 0 ] && [ "$rc_trace" -ne 3 ]; then
-		echo "ERROR: kernel-assisted trace readback failed (rc=$rc_trace)" >&2
+		echo "ERROR: kernel-assisted trace (0x7e100000) readback failed (rc=$rc_trace)" >&2
 		return 1
 	fi
 	if [ "$rc_ramoops" -ne 0 ] && [ "$rc_ramoops" -ne 3 ]; then
@@ -160,7 +168,7 @@ cmd_test_persist() {
 		return 1
 	fi
 
-	log "Kernel-assisted diagnostic RAM readback verified (0x7e000000 ramoops + 0x7e100000 trace via /dev/rd08_kexec; live RAM untouched)."
+	log "Kernel-assisted diagnostic RAM readback verified (0x57f00000 low trace + 0x7e000000 ramoops + 0x7e100000 trace via /dev/rd08_kexec; live RAM untouched)."
 }
 
 prepare_kernel_image() {
@@ -295,12 +303,12 @@ cmd_boot_once() {
 		echo "manual-trial $(date +%s)" > "$TRIAL_FLAG"
 	fi
 
-	# Phase 2: Preflight passed; arm hardware watchdog + EXIT reboot trap before quiesce
+	# Phase 2: Preflight passed; set EXIT trap before quiesce, then quiesce, then arm watchdog right before kexec
 	QUIESCED=1
 	trap on_exit_check EXIT
-	arm_procd_watchdog
 	led_orange_fast_blink
 	quiesce_stock_services
+	arm_procd_watchdog
 
 	log "Executing kexec (watchdog rollback=${WDT_SEC}s, opts='${EXTRA_LOAD_ARGS:-none}')..."
 	sync
@@ -308,12 +316,12 @@ cmd_boot_once() {
 		# shellcheck disable=SC2086
 		"$loader" --kernel "$KERNEL_RAW" --dtb "$DTB_FILE" \
 			--initrd "$INITRD_FILE" --cmdline "$CMDLINE_DEFAULT" \
-			--wdt-sec "$WDT_SEC" $EXTRA_LOAD_ARGS --exec || return 1
+			--wdt-sec "$WDT_SEC" $EXTRA_LOAD_ARGS --exec >> "$LAST_BOOT_LOG" 2>&1 || return 1
 	else
 		# shellcheck disable=SC2086
 		"$loader" --kernel "$KERNEL_RAW" --dtb "$DTB_FILE" \
 			--cmdline "$CMDLINE_DEFAULT" --wdt-sec "$WDT_SEC" \
-			$EXTRA_LOAD_ARGS --exec || return 1
+			$EXTRA_LOAD_ARGS --exec >> "$LAST_BOOT_LOG" 2>&1 || return 1
 	fi
 
 	# Should never return after RD08_KEXEC_IOC_EXEC
@@ -400,9 +408,10 @@ cmd_dump_log() {
 	fi
 
 	echo "================================================================"
-	echo "1. KEXEC FLIGHT RECORDER (0x7e100000)"
+	echo "1. KEXEC FLIGHT RECORDER (0x57f00000 primary / 0x7e100000 fallback)"
 	echo "================================================================"
 	if [ -x "$dumper" ]; then
+		"$dumper" --addr 0x57f00000 --dump-trace || true
 		"$dumper" --dump-trace || true
 	else
 		echo "(missing $dumper)"

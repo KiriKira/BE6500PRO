@@ -33,6 +33,7 @@ typedef signed long long int64_t;
 #define RD08_RAMOOPS_SIZE         0x00100000ULL
 
 #define RD08_TRACE_PHYS_ADDR      0x7e100000ULL
+#define RD08_TRACE_LOW_PHYS_ADDR  0x57f00000ULL
 #define RD08_TRACE_SIZE           0x00001000ULL
 #define RD08_TRACE_MAGIC          0x54384452U /* "RD8T" LE */
 

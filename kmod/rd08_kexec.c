@@ -103,6 +103,8 @@ static int is_safe_dst_range(uint64_t pa, uint64_t size)
 		return 0;
 	if (ranges_overlap(pa, end, RD08_RAMOOPS_ADDR, RD08_TRACE_PHYS_ADDR + RD08_TRACE_SIZE))
 		return 0;
+	if (ranges_overlap(pa, end, RD08_TRACE_LOW_PHYS_ADDR, RD08_TRACE_LOW_PHYS_ADDR + RD08_TRACE_SIZE))
+		return 0;
 	return 1;
 }
 
@@ -126,6 +128,7 @@ static void *alloc_safe_page(uint64_t avoid_start, uint64_t avoid_end, uint64_t 
 		pa = arm64_va_to_pa_hw(pg);
 		if (pa != 0 &&
 		    !ranges_overlap(pa, pa + PAGE_SIZE, RD08_RAMOOPS_ADDR, RD08_TRACE_PHYS_ADDR + RD08_TRACE_SIZE) &&
+		    !ranges_overlap(pa, pa + PAGE_SIZE, RD08_TRACE_LOW_PHYS_ADDR, RD08_TRACE_LOW_PHYS_ADDR + RD08_TRACE_SIZE) &&
 		    !(avoid_end > avoid_start && ranges_overlap(pa, pa + PAGE_SIZE, avoid_start, avoid_end))) {
 			chosen = pg;
 			break;
@@ -438,21 +441,21 @@ static long handle_exec(void)
 	if (g_kexec.boot.flags & RD08_BOOT_FLAG_DRY_RUN) {
 		int trace_ok;
 		lin_off = (uint64_t)(uintptr_t)tramp_va - tramp_pa;
-		trace_ok = (arm64_va_to_pa_hw((const void *)(uintptr_t)(RD08_TRACE_PHYS_ADDR + lin_off)) == RD08_TRACE_PHYS_ADDR);
+		trace_ok = (arm64_va_to_pa_hw((const void *)(uintptr_t)(RD08_TRACE_LOW_PHYS_ADDR + lin_off)) == RD08_TRACE_LOW_PHYS_ADDR);
 		printk(KERN_INFO "rd08_kexec: dry-run flight-recorder linear-map check pa=0x%llx ok=%d\n",
-		       (unsigned long long)RD08_TRACE_PHYS_ADDR, trace_ok);
+		       (unsigned long long)RD08_TRACE_LOW_PHYS_ADDR, trace_ok);
 		free_pages((unsigned long)(uintptr_t)tramp_va, 0);
 		free_pages((unsigned long)(uintptr_t)pgd_va, 0);
 		free_pages((unsigned long)(uintptr_t)pmd_va, 0);
 		return 0;
 	}
 
-	/* Map RAM Flight Recorder via linear offset validated against hardware AT S1E1R */
+	/* Map low-RAM Flight Recorder (below entry_pa) via linear offset validated against hardware AT S1E1R */
 	lin_off = (uint64_t)(uintptr_t)tramp_va - tramp_pa;
-	tr = (struct rd08_kexec_trace *)(uintptr_t)(RD08_TRACE_PHYS_ADDR + lin_off);
-	if (arm64_va_to_pa_hw(tr) != RD08_TRACE_PHYS_ADDR) {
+	tr = (struct rd08_kexec_trace *)(uintptr_t)(RD08_TRACE_LOW_PHYS_ADDR + lin_off);
+	if (arm64_va_to_pa_hw(tr) != RD08_TRACE_LOW_PHYS_ADDR) {
 		printk(KERN_WARNING "rd08_kexec: linear map mismatch for trace PA 0x%llx; flight recorder disabled\n",
-		       (unsigned long long)RD08_TRACE_PHYS_ADDR);
+		       (unsigned long long)RD08_TRACE_LOW_PHYS_ADDR);
 		tr = NULL;
 	} else {
 		memset(tr, 0, sizeof(*tr));
@@ -526,7 +529,7 @@ static long handle_exec(void)
 
 	((tramp_fn_t)(uintptr_t)tramp_pa)(
 		g_kexec.table_head_pa,
-		tr ? RD08_TRACE_PHYS_ADDR : 0ULL,
+		tr ? RD08_TRACE_LOW_PHYS_ADDR : 0ULL,
 		g_kexec.boot.entry_pa,
 		g_kexec.boot.dtb_pa);
 
@@ -539,14 +542,16 @@ static int handle_read_diag(const struct rd08_kexec_read_diag *req)
 	uint64_t end, off, probe_pa, lin_off;
 	void *probe;
 	const uint64_t max_len = RD08_RAMOOPS_SIZE + RD08_TRACE_SIZE;
-	const uint64_t diag_end = RD08_TRACE_PHYS_ADDR + RD08_TRACE_SIZE;
+	const uint64_t diag_hi_end = RD08_TRACE_PHYS_ADDR + RD08_TRACE_SIZE;
+	const uint64_t diag_lo_end = RD08_TRACE_LOW_PHYS_ADDR + RD08_TRACE_SIZE;
 
 	if (!req || req->size == 0 || req->size > max_len || !req->user_buf)
 		return -EINVAL;
 	end = req->phys_addr + req->size;
 	if (end < req->phys_addr)
 		return -EINVAL;
-	if (req->phys_addr < RD08_RAMOOPS_ADDR || end > diag_end)
+	if (!((req->phys_addr >= RD08_RAMOOPS_ADDR && end <= diag_hi_end) ||
+	      (req->phys_addr >= RD08_TRACE_LOW_PHYS_ADDR && end <= diag_lo_end)))
 		return -EINVAL;
 
 	probe = (void *)(uintptr_t)__get_free_pages(GFP_KERNEL, 0);

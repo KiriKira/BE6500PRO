@@ -274,7 +274,7 @@ static void usage(const char *argv0)
 		"  --entry <hex>            2MB-aligned base PA (default 0x%llx)\n"
 		"  --dtb-addr <hex>         DTB PA (0 = auto after kernel BSS)\n"
 		"  --initrd-addr <hex>      Initrd PA (0 = auto after DTB)\n"
-		"  --wdt-sec <sec>          Watchdog timeout seconds (default 90, 0=off)\n"
+		"  --wdt-sec <sec>          Watchdog timeout seconds (default 30, 0=off)\n"
 		"  --skip-dev-shutdown      Skip kernel device_shutdown()\n"
 		"  --skip-syscore           Skip kernel syscore_shutdown()\n"
 		"  --iomem <path>           Override /proc/iomem (for testing)\n"
@@ -293,7 +293,7 @@ int main(int argc, char **argv)
 	const char *kallsyms_path = "/proc/kallsyms";
 	uint64_t entry_base_pa = RD08_DEFAULT_ENTRY_PA;
 	uint64_t dtb_pa = 0, initrd_pa = 0;
-	int wdt_sec = 90;
+	int wdt_sec = 30;
 	int do_dry_run = 0, do_kmod_dry_run = 0, do_exec = 0;
 	int skip_dev_shut = 0, skip_syscore = 0;
 	int i;
@@ -355,7 +355,7 @@ int main(int argc, char **argv)
 
 	kernel_load_pa = entry_base_pa + hdr.text_offset;
 	kernel_mem_sz = (hdr.image_size > kern_len) ? hdr.image_size : (uint64_t)kern_len;
-	kernel_end_pa = ALIGN_UP(kernel_load_pa + kernel_mem_sz, 0x10000ULL);
+	kernel_end_pa = ALIGN_UP(kernel_load_pa + kernel_mem_sz, 0x200000ULL);
 
 	if (read_entire_file(dtb_path, &dtb_buf, &dtb_len) != 0) {
 		fprintf(stderr, "ERROR: failed to read dtb '%s'\n", dtb_path);
@@ -467,8 +467,12 @@ int main(int argc, char **argv)
 	}
 
 	if (do_exec) {
+		printf("[loader] step 1: offlining secondary CPUs...\n");
+		fflush(stdout);
 		if (ensure_single_cpu0() != 0)
 			return 1;
+		printf("[loader] step 1 OK: CPU0 only\n");
+		fflush(stdout);
 	} else {
 		if (pin_cpu0_only() != 0)
 			return 1;
@@ -545,9 +549,20 @@ int main(int argc, char **argv)
 			}
 		}
 
-		if (do_exec && wdt_sec > 0)
-			wfd = arm_watchdog_fd(wdt_sec);
+		if (do_exec) {
+			printf("[loader] step 2 OK: segments staged into /dev/rd08_kexec\n");
+			fflush(stdout);
+		}
 
+		if (do_exec && wdt_sec > 0) {
+			wfd = arm_watchdog_fd(wdt_sec);
+			printf("[loader] step 3 OK: wdt_sec=%d wfd=%d\n", wdt_sec, wfd);
+			fflush(stdout);
+		}
+
+		if (do_exec) {
+			printf("[loader] step 4: calling RD08_KEXEC_IOC_EXEC...\n");
+		}
 		fflush(stdout);
 		fflush(stderr);
 		sync();
