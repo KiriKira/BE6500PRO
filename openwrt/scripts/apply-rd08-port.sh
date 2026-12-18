@@ -71,13 +71,36 @@ fi
 
 echo "==> Adding ipq-wifi-xiaomi_be6500-pro board data..."
 IPQ_WIFI_DIR="$WRT_DIR/package/firmware/ipq-wifi"
-if [ -f "$IPQ_WIFI_DIR/src/board-xiaomi_be6500.ipq5332" ]; then
-	cp -f "$IPQ_WIFI_DIR/src/board-xiaomi_be6500.ipq5332" \
-		"$IPQ_WIFI_DIR/src/board-xiaomi_be6500-pro.ipq5332"
-fi
-if [ -f "$IPQ_WIFI_DIR/src/board-xiaomi_be6500.qcn9274" ]; then
-	cp -f "$IPQ_WIFI_DIR/src/board-xiaomi_be6500.qcn9274" \
-		"$IPQ_WIFI_DIR/src/board-xiaomi_be6500-pro.qcn9274"
+# RD08 Pro board data. Authoritative source = stock BDFs confirmed by reverse
+# engineering (docs/WIFI_BRINGUP_EVIDENCE.md / REVIEW_FIXES.md §1): internal
+# IPQ5332 board-id 0x12 (bdwlan.b12) and QCN9224 board-id 0x02
+# (qcn9224/bdwlan.b0002). Drop the real blobs into openwrt/wifi-board/ to ship
+# exact calibration (see its README). Otherwise fall back to the gl-be6500
+# board data: same SoC (ipq5322) and same internal board-id 18, but its QCN9224
+# is board-id 21 (RD08 is 2) so QCN tuning then relies on the ddwrt board-2.bin
+# reference entry and should be replaced with the stock bdwlan.b0002.
+# NOTE: do NOT source from xiaomi_be6500 -- that device is ipq5312, not ipq5322.
+if [ -d "$IPQ_WIFI_DIR/src" ]; then
+	for radio in ipq5332 qcn9274; do
+		dst="$IPQ_WIFI_DIR/src/board-xiaomi_be6500-pro.$radio"
+		drop="$PORT_DIR/wifi-board/board-xiaomi_be6500-pro.$radio"
+		gl="$IPQ_WIFI_DIR/src/board-glinet_gl-be6500.$radio"
+		if [ -f "$drop" ]; then
+			cp -f "$drop" "$dst"
+			echo "    [$radio] using RD08 stock BDF from wifi-board/"
+		elif [ -f "$gl" ]; then
+			cp -f "$gl" "$dst"
+			if [ "$radio" = qcn9274 ]; then
+				echo "    [$radio] WARNING: no RD08 BDF; fell back to gl-be6500 (board-id 21)." >&2
+				echo "             RD08 QCN9224 is board-id 2 -- drop stock bdwlan.b0002 into wifi-board/." >&2
+			else
+				echo "    [$radio] no RD08 BDF; using gl-be6500 (same internal board-id 18)"
+			fi
+		else
+			echo "    [$radio] WARNING: no board data (neither wifi-board/ nor gl-be6500 present);" >&2
+			echo "             ipq-wifi-xiaomi_be6500-pro will be incomplete for this radio." >&2
+		fi
+	done
 fi
 if [ -f "$IPQ_WIFI_DIR/Makefile" ] && ! grep -q 'xiaomi_be6500-pro' "$IPQ_WIFI_DIR/Makefile"; then
 	python3 - "$IPQ_WIFI_DIR/Makefile" << 'PY'

@@ -17,22 +17,33 @@ PR #1 提供了一次独立逆向取证。按"只采纳证据、不采纳推论"
 
 ## 1. Wi-Fi 可行性（第一优先级，go/no-go）
 
-**结论：暂无证据表明 Wi-Fi 是硬堵。** 依据（基于 VIKINGYFY/immortalwrt 6.18 源码树核实）：
+**结论：GO —— 无硬堵。** hermes 已按请求从原厂只读取证全部 5 项（见 PR #1 新增的 `WIFI_BRINGUP_EVIDENCE.md`），逐条核对后设备专属参数全部与本仓库一致。
 
-1. 同款 SoC + 射频拓扑（IPQ5322 内置 WCSS + QCN9224 PCIe，经 WSI/MLO）在该树上已被 `gl-be6500`（Flint 3）与 `xiaomi_be6500`（非 Pro）支持，带完整 `wifi0`+`wifi1` 节点与 caldata 提取。
-2. 6.18 的 `q6_region@0x4a900000` 与原厂 `wcnss@0x4a900000` 基址一致 → TZ 对同一签名 Q6 固件在同一地址的 PAS 认证应当通过。
-3. QCN9224 走 PCIe MHI 自带固件下载（不经 TZ），由 6.18 的 PCIe 驱动 PERST 复位，恢复路径自洽。
+### 1.1 原厂取证核对结果
 
-**kexec 特有风险与本仓库缓解**：
-- Q6 在原厂已启动后被 6.18 重新 PAS 拉起 → 本次已在 stage-1 `quiesce` 里加入 `echo stop > /sys/class/remoteproc/*/state` 做干净 PAS shutdown，让 6.18 从 offline 状态拉起。
-- QCN9224 残留 DMA / 未复位 → stage-1 已 `echo 1 > /sys/bus/pci/devices/<wifi>/remove` 干净移除端点。
+| 项 | 原厂事实 | 对本仓库的影响 |
+| --- | --- | --- |
+| QCN9224 数量/接口 | **只有一块**，接 `pcie1@18000000`（domain1），PERST=**GPIO47** active-low；pcie0/pcie2 均 disabled；无 `wake-gpios`；`/sys/class/remoteproc` 只有一个 `QCN9224_PCI1` 实例 | 与 6.18 `ipq5332-common-wifi.dtsi`（`&pcie1` okay、`perst-gpios=<&tlmm 47 GPIO_ACTIVE_LOW>`）逐字匹配，**不需要补 pcie0/wifi2** |
+| 内置射频 board-id | `qcom,board_id = 0x12`（固件 `bdwlan.b12`） | 仓库 DTS `wifi0 board-id=18` **已确认正确** |
+| QCN9224 board-id | `0x2`（固件 `qcn9224/bdwlan.b0002`，**无 b15**） | 仓库 DTS `wifi1 board-id=2` **已确认正确；切勿改成 21**（21=0x15 是 gl-be6500 自己的 BDF，也是原厂那块 disabled 的 pcie0 候选描述） |
+| ART 校准偏移 | 内置 `0x1000/0x20000`、QCN `0x26800/0x2d000`（运行时 caldata 大小 0x20000 / 0x2d000，与非 Pro 一致） | `12-ath12k-caldata` 经 apply 脚本挂到 `xiaomi,be6500` 分支即得到这组偏移，正确 |
+| 固件 | 原厂为 QSDK `5332.wlanfw.eval`（`/lib/firmware/IPQ5332/WIFI_FW/…`，`fw_version 0x1106ffff`），**无** `/lib/firmware/ath12k/` | 见 1.2 |
+| remoteproc | `d100000.remoteproc`(Q6)、`4ab000.remoteproc_pd1`(WCSS PD)、`QCN9224_PCI1` 三个均 running | quiesce 的 `echo stop` 路径有效 |
 
-**仍需原厂固件/源码确认的 5 项**（已在 PR #1 以 `@hermes` 请求拉取）：
-1. 原厂 DTB 的 wifi/pcie 节点：QCN9224 接 pcie0/pcie1、PERST/wake GPIO，以及**是一块还是两块** QCN9224（原厂保留了 `qcn9224_pcie0` + `qcn9224_pcie1` 两个 50 MB 区；6.18 common-wifi.dtsi 只接一个 PCIe 射频，若是两块则需补 `pcie0`+`wifi2`）。
-2. 原厂 `0:art` 校准数据偏移（内置 cal-ahb 与 QCN9274 cal-pci）。
-3. 原厂 `board-2.bin`/BDF 与 RD08 实际 `qcom,board-id`（现仓库 `wifi1` board-id=2 抄自参考板，`gl-be6500` 用 21，存疑）。
-4. 原厂 ath12k 固件版本（IPQ5332/hw1.0 + QCN9274/hw2.0）与 6.18 的 ABI 兼容性。
-5. 原厂 `/sys/class/remoteproc/*` 列表，确认 Q6/WCSS 可被干净 stop。
+### 1.2 固件 ABI（原 5 项里唯一曾无结论的一项）—— 已收口
+
+6.18 的 `qualcommbe/ipq53xx` 目标**默认自带 ath12k 固件**（`target.mk`: `ath12k-firmware-ipq5332-ddwrt` + `ath12k-firmware-qcn9274-ddwrt`，装到 `ath12k/IPQ5332/hw1.0/`、`ath12k/QCN9274/hw2.0/`）。内置 Q6 走 `firmware-name = "ath12k/IPQ5332/hw1.0/q6_fw0.mdt"` 经 TZ PAS 加载。**因此根本不加载原厂 eval 固件**，"eval↔ath12k ABI" 这个担忧不成立。同 SoC（ipq5322）的 `glinet_gl-be6500` 用的就是这套 ddwrt 固件并已在该树上作为正式设备工作 → 同一 IPQ5332 TZ 能通过其 PAS 认证。
+
+> 更正：树里 `xiaomi_be6500`（非 Pro）SOC 是 **ipq5312**，不是 ipq5322，不能作对标；真正同 SoC 的参考设备只有 **glinet_gl-be6500（ipq5322）**，dtsi/固件包/拓扑一致。
+
+### 1.3 go/no-go 判定与剩余项
+
+判定 **GO**：设备专属参数（单卡 / pcie1 / PERST47、内置 board-id 18、QCN board-id 2、caldata 偏移）全部与原厂一致，固件由 6.18 自带且有同 SoC 已支持设备背书。
+
+剩余项（均非"永远点不亮"）：
+- **（上机验证）** Q6/WCSS 在 kexec 后的 PAS 重新认证 —— 缓解：quiesce 先 `echo stop` 让三个 remoteproc 干净下线。
+- **（上机验证）** QCN9224 / PCIe RC 在 stage-2 的重新 probe（PERST GPIO47）—— 缓解：quiesce 先 `remove` 端点，6.18 qcom-pcie 驱动 probe 时重跑控制器初始化并拉 PERST。
+- **（编译期，已请 hermes 拉二进制 blob）** 权威板数据：`bdwlan.b12`（内置 0x12，63,488 B）与 `qcn9224/bdwlan.b0002`（QCN 0x2，100,352 B）。用于生成 RD08 自己的 `ipq-wifi-xiaomi_be6500-pro`，而不是拷 gl-be6500（QCN board-id 21）或非 Pro（ipq5312）的板数据。拿到前，`apply-rd08-port.sh` 回退到 gl-be6500 板数据（内置 board-id 18 恰好相同）并对 QCN 的 board-id 差异告警；drop-in 位置见 `openwrt/wifi-board/README.md`。
 
 ---
 
