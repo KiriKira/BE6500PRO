@@ -7,6 +7,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <unistd.h>
 
@@ -172,16 +173,58 @@ static int write_canary(const char *mem_path, int is_file, uint64_t phys_addr, u
 	return 0;
 }
 
+static int read_via_kexec_dev(const char *dev_path, uint64_t phys_addr, size_t size, uint8_t **out_buf)
+{
+	int fd;
+	uint8_t *buf;
+	struct rd08_kexec_read_diag req;
+
+	if (size == 0) {
+		errno = EINVAL;
+		return -1;
+	}
+
+	fd = open(dev_path, O_RDWR);
+	if (fd < 0)
+		return -1;
+
+	buf = calloc(1, size);
+	if (!buf) {
+		int saved = errno;
+		close(fd);
+		errno = saved;
+		return -1;
+	}
+
+	memset(&req, 0, sizeof(req));
+	req.phys_addr = phys_addr;
+	req.size = (uint64_t)size;
+	req.user_buf = (uint64_t)(uintptr_t)buf;
+
+	if (ioctl(fd, RD08_KEXEC_IOC_READ_DIAG, &req) < 0) {
+		int saved = errno;
+		free(buf);
+		close(fd);
+		errno = saved;
+		return -1;
+	}
+
+	close(fd);
+	*out_buf = buf;
+	return 0;
+}
+
 int main(int argc, char **argv)
 {
 	uint64_t phys_addr = RD08_RAMOOPS_ADDR;
 	size_t size = RD08_RAMOOPS_SIZE;
 	int addr_set = 0, size_set = 0;
 	const char *mem_path = "/dev/mem";
+	const char *kexec_dev = "/dev/rd08_kexec";
 	const char *raw_out = NULL;
-	int is_file = 0, do_dump_trace = 0, do_write_canary = 0;
+	int is_file = 0, use_kexec_dev = 0, do_dump_trace = 0, do_write_canary = 0;
 	uint64_t canary_ts = 0;
-	int i, fd, found = 0;
+	int i, fd = -1, found = 0;
 	const uint8_t *mem_buf = NULL;
 	uint8_t *heap_buf = NULL;
 
@@ -197,6 +240,9 @@ int main(int argc, char **argv)
 		} else if (strcmp(argv[i], "--file") == 0 && i + 1 < argc) {
 			mem_path = argv[++i];
 			is_file = 1;
+		} else if (strcmp(argv[i], "--kexec-dev") == 0 && i + 1 < argc) {
+			kexec_dev = argv[++i];
+			use_kexec_dev = 1;
 		} else if (strcmp(argv[i], "--raw") == 0 && i + 1 < argc) {
 			raw_out = argv[++i];
 		} else if (strcmp(argv[i], "--dump-trace") == 0) {
@@ -206,11 +252,16 @@ int main(int argc, char **argv)
 			canary_ts = strtoull(argv[++i], NULL, 0);
 		} else {
 			fprintf(stderr,
-				"Usage: %s [--addr 0x%llx] [--size 0x%llx] [--mem /dev/mem | --file dump.bin]\n"
+				"Usage: %s [--addr 0x%llx] [--size 0x%llx] [--mem /dev/mem | --file dump.bin | --kexec-dev /dev/rd08_kexec]\n"
 				"          [--raw out.bin] [--dump-trace] [--write-canary <u64>]\n",
 				argv[0], (unsigned long long)RD08_RAMOOPS_ADDR, (unsigned long long)RD08_RAMOOPS_SIZE);
 			return 2;
 		}
+	}
+
+	if (is_file && use_kexec_dev) {
+		fprintf(stderr, "ERROR: --file and --kexec-dev are mutually exclusive\n");
+		return 2;
 	}
 
 	if (do_write_canary) {
@@ -226,13 +277,12 @@ int main(int argc, char **argv)
 			size = RD08_TRACE_SIZE;
 	}
 
-	fd = open(mem_path, O_RDONLY);
-	if (fd < 0) {
-		perror("open");
-		return 1;
-	}
-
 	if (is_file) {
+		fd = open(mem_path, O_RDONLY);
+		if (fd < 0) {
+			perror("open");
+			return 1;
+		}
 		heap_buf = calloc(1, size);
 		if (!heap_buf) {
 			close(fd);
@@ -247,14 +297,46 @@ int main(int argc, char **argv)
 		}
 		size = (size_t)n;
 		mem_buf = heap_buf;
-	} else {
-		void *m = mmap(NULL, size, PROT_READ, MAP_SHARED, fd, (off_t)phys_addr);
-		if (m == MAP_FAILED) {
-			perror("mmap(/dev/mem)");
-			close(fd);
+	} else if (use_kexec_dev) {
+		if (read_via_kexec_dev(kexec_dev, phys_addr, size, &heap_buf) != 0) {
+			fprintf(stderr,
+				"ERROR: failed reading diag RAM via %s: %s (ensure rd08_kexec.ko is loaded)\n",
+				kexec_dev, strerror(errno));
 			return 1;
 		}
-		mem_buf = (const uint8_t *)m;
+		mem_buf = heap_buf;
+	} else {
+		fd = open(mem_path, O_RDONLY);
+		if (fd < 0) {
+			int open_err = errno;
+			if ((open_err == EPERM || open_err == EACCES || open_err == ENOENT) &&
+			    read_via_kexec_dev(kexec_dev, phys_addr, size, &heap_buf) == 0) {
+				mem_buf = heap_buf;
+			} else {
+				fprintf(stderr,
+					"ERROR: open(%s): %s (and fallback %s failed: %s; check CONFIG_STRICT_DEVMEM / load rd08_kexec.ko)\n",
+					mem_path, strerror(open_err), kexec_dev, strerror(errno));
+				return 1;
+			}
+		} else {
+			void *m = mmap(NULL, size, PROT_READ, MAP_SHARED, fd, (off_t)phys_addr);
+			if (m != MAP_FAILED) {
+				mem_buf = (const uint8_t *)m;
+			} else {
+				int mmap_err = errno;
+				close(fd);
+				fd = -1;
+				if ((mmap_err == EPERM || mmap_err == EACCES || mmap_err == ENOENT) &&
+				    read_via_kexec_dev(kexec_dev, phys_addr, size, &heap_buf) == 0) {
+					mem_buf = heap_buf;
+				} else {
+					fprintf(stderr,
+						"ERROR: mmap(%s): %s (fallback %s failed: %s; CONFIG_STRICT_DEVMEM may require loading rd08_kexec.ko)\n",
+						mem_path, strerror(mmap_err), kexec_dev, strerror(errno));
+					return 1;
+				}
+			}
+		}
 	}
 
 	if (raw_out) {
@@ -277,9 +359,12 @@ int main(int argc, char **argv)
 			memcpy(&tr, mem_buf, sizeof(tr));
 			rc = print_trace_struct(&tr, phys_addr);
 		}
-		if (heap_buf) free(heap_buf);
-		else munmap((void *)(uintptr_t)mem_buf, size);
-		close(fd);
+		if (heap_buf)
+			free(heap_buf);
+		else if (mem_buf)
+			munmap((void *)(uintptr_t)mem_buf, size);
+		if (fd >= 0)
+			close(fd);
 		return rc;
 	}
 
@@ -290,8 +375,9 @@ int main(int argc, char **argv)
 
 	if (heap_buf)
 		free(heap_buf);
-	else
+	else if (mem_buf)
 		munmap((void *)(uintptr_t)mem_buf, size);
-	close(fd);
+	if (fd >= 0)
+		close(fd);
 	return (found > 0) ? 0 : 3;
 }

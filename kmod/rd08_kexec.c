@@ -436,6 +436,11 @@ static long handle_exec(void)
 	       g_kexec.nr_pages);
 
 	if (g_kexec.boot.flags & RD08_BOOT_FLAG_DRY_RUN) {
+		int trace_ok;
+		lin_off = (uint64_t)(uintptr_t)tramp_va - tramp_pa;
+		trace_ok = (arm64_va_to_pa_hw((const void *)(uintptr_t)(RD08_TRACE_PHYS_ADDR + lin_off)) == RD08_TRACE_PHYS_ADDR);
+		printk(KERN_INFO "rd08_kexec: dry-run flight-recorder linear-map check pa=0x%llx ok=%d\n",
+		       (unsigned long long)RD08_TRACE_PHYS_ADDR, trace_ok);
 		free_pages((unsigned long)(uintptr_t)tramp_va, 0);
 		free_pages((unsigned long)(uintptr_t)pgd_va, 0);
 		free_pages((unsigned long)(uintptr_t)pmd_va, 0);
@@ -529,6 +534,49 @@ static long handle_exec(void)
 	return -EFAULT;
 }
 
+static int handle_read_diag(const struct rd08_kexec_read_diag *req)
+{
+	uint64_t end, off, probe_pa, lin_off;
+	void *probe;
+	const uint64_t max_len = RD08_RAMOOPS_SIZE + RD08_TRACE_SIZE;
+	const uint64_t diag_end = RD08_TRACE_PHYS_ADDR + RD08_TRACE_SIZE;
+
+	if (!req || req->size == 0 || req->size > max_len || !req->user_buf)
+		return -EINVAL;
+	end = req->phys_addr + req->size;
+	if (end < req->phys_addr)
+		return -EINVAL;
+	if (req->phys_addr < RD08_RAMOOPS_ADDR || end > diag_end)
+		return -EINVAL;
+
+	probe = (void *)(uintptr_t)__get_free_pages(GFP_KERNEL, 0);
+	if (!probe)
+		return -ENOMEM;
+	probe_pa = arm64_va_to_pa_hw(probe);
+	free_pages((unsigned long)(uintptr_t)probe, 0);
+	if (probe_pa == 0)
+		return -EFAULT;
+	lin_off = (uint64_t)(uintptr_t)probe - probe_pa;
+
+	for (off = 0; off < req->size; ) {
+		uint64_t cur_pa = req->phys_addr + off;
+		uint64_t page_off = cur_pa & (PAGE_SIZE - 1ULL);
+		uint64_t chunk = PAGE_SIZE - page_off;
+		const void *va;
+
+		if (chunk > req->size - off)
+			chunk = req->size - off;
+		va = (const void *)(uintptr_t)(cur_pa + lin_off);
+		if (arm64_va_to_pa_hw(va) != cur_pa)
+			return -EFAULT;
+		if (__arch_copy_to_user((void *)(uintptr_t)(req->user_buf + off), va, (unsigned long)chunk) != 0)
+			return -EFAULT;
+		off += chunk;
+	}
+
+	return 0;
+}
+
 static int kexec_dev_open(void *inode, void *file)
 {
 	(void)inode;
@@ -594,6 +642,13 @@ static long kexec_dev_ioctl(void *file, unsigned int cmd, unsigned long arg)
 
 	case RD08_KEXEC_IOC_EXEC:
 		return handle_exec();
+
+	case RD08_KEXEC_IOC_READ_DIAG: {
+		struct rd08_kexec_read_diag req;
+		if (__arch_copy_from_user(&req, (const void *)(uintptr_t)arg, sizeof(req)) != 0)
+			return -EFAULT;
+		return handle_read_diag(&req);
+	}
 
 	default:
 		return -EINVAL;

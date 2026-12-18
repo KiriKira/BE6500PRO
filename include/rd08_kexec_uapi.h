@@ -122,6 +122,12 @@ struct rd08_kexec_status {
 	uint64_t idmap_pgd_pa;
 };
 
+struct rd08_kexec_read_diag {
+	uint64_t phys_addr;
+	uint64_t size;
+	uint64_t user_buf;
+};
+
 /* Standard Linux generic _IOC encoding */
 #define RD08_IOC_NONE   0U
 #define RD08_IOC_WRITE  1U
@@ -136,5 +142,6 @@ struct rd08_kexec_status {
 #define RD08_KEXEC_IOC_SET_BOOT    RD08_IOC(RD08_IOC_WRITE, RD08_KEXEC_MAGIC, 0x04, sizeof(struct rd08_kexec_boot))
 #define RD08_KEXEC_IOC_STATUS      RD08_IOC(RD08_IOC_READ,  RD08_KEXEC_MAGIC, 0x05, sizeof(struct rd08_kexec_status))
 #define RD08_KEXEC_IOC_EXEC        RD08_IOC(RD08_IOC_NONE,  RD08_KEXEC_MAGIC, 0x06, 0)
+#define RD08_KEXEC_IOC_READ_DIAG   RD08_IOC(RD08_IOC_WRITE, RD08_KEXEC_MAGIC, 0x07, sizeof(struct rd08_kexec_read_diag))
 
 #endif /* RD08_KEXEC_UAPI_H */

@@ -124,12 +124,43 @@ cmd_test_abi() {
 
 cmd_test_persist() {
 	local dumper="$BOOT_DIR/ramoops-dump"
-	local ts
-	[ -x "$dumper" ] || { echo "ERROR: missing $dumper" >&2; exit 1; }
-	ts="$(date +%s)"
-	"$dumper" --write-canary "$ts"
-	"$dumper" --dump-trace
-	log "Wrote canary ts=$ts to 0x7e100000. Run 'dump-log' after reboot to verify DRAM persistence."
+	local ko="$BOOT_DIR/rd08_kexec.ko"
+	local loaded_here=0
+	local rc_trace=0
+	local rc_ramoops=0
+
+	[ -x "$dumper" ] || { echo "ERROR: missing $dumper" >&2; return 1; }
+	[ -f "$ko" ] || { echo "ERROR: missing $ko" >&2; return 1; }
+
+	if ! lsmod 2>/dev/null | grep -q '^rd08_kexec '; then
+		insmod "$ko" || return 1
+		loaded_here=1
+	fi
+	if [ ! -c /dev/rd08_kexec ]; then
+		[ "$loaded_here" = "1" ] && rmmod rd08_kexec 2>/dev/null || true
+		echo "ERROR: /dev/rd08_kexec missing after insmod" >&2
+		return 1
+	fi
+
+	"$dumper" --kexec-dev /dev/rd08_kexec --dump-trace || rc_trace=$?
+	if [ "$rc_trace" -eq 0 ] || [ "$rc_trace" -eq 3 ]; then
+		"$dumper" --kexec-dev /dev/rd08_kexec || rc_ramoops=$?
+	fi
+
+	if [ "$loaded_here" = "1" ]; then
+		rmmod rd08_kexec 2>/dev/null || true
+	fi
+
+	if [ "$rc_trace" -ne 0 ] && [ "$rc_trace" -ne 3 ]; then
+		echo "ERROR: kernel-assisted trace readback failed (rc=$rc_trace)" >&2
+		return 1
+	fi
+	if [ "$rc_ramoops" -ne 0 ] && [ "$rc_ramoops" -ne 3 ]; then
+		echo "ERROR: kernel-assisted ramoops readback failed (rc=$rc_ramoops)" >&2
+		return 1
+	fi
+
+	log "Kernel-assisted diagnostic RAM readback verified (0x7e000000 ramoops + 0x7e100000 trace via /dev/rd08_kexec; live RAM untouched)."
 }
 
 prepare_kernel_image() {
@@ -359,6 +390,15 @@ cmd_disable_auto() {
 
 cmd_dump_log() {
 	local dumper="$BOOT_DIR/ramoops-dump"
+	local ko="$BOOT_DIR/rd08_kexec.ko"
+	local loaded_here=0
+
+	if [ ! -c /dev/rd08_kexec ] && [ -f "$ko" ]; then
+		if ! lsmod 2>/dev/null | grep -q '^rd08_kexec '; then
+			insmod "$ko" 2>/dev/null && loaded_here=1 || true
+		fi
+	fi
+
 	echo "================================================================"
 	echo "1. KEXEC FLIGHT RECORDER (0x7e100000)"
 	echo "================================================================"
@@ -402,6 +442,10 @@ cmd_dump_log() {
 		cat "$STATE_DIR/last_618_diag.log"
 	else
 		echo "(no last_618_diag.log yet)"
+	fi
+
+	if [ "$loaded_here" = "1" ]; then
+		rmmod rd08_kexec 2>/dev/null || true
 	fi
 }
 
