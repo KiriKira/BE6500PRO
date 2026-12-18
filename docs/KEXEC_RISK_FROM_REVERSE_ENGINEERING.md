@@ -184,3 +184,70 @@ reserved-memory     14 节点，0x49b00000-0x56300000 连续 174 MB
 ```
 
 Stage-2 可用安全窗口（扣除上述保留后）与原仓库 `0x56300000-0x7e000000` 判断一致；**问题不在窗口选择，而在 Stage-2 运行期是否把这些区重新声明给内核**。
+
+---
+
+## 附二：R2 / R3 / R4 的代码核对结果
+
+> 核对对象：`kmod/rd08_kexec.c`（792 行）、`kmod/arm64_trampoline.S`（139 行）、`scripts/kexec-safe-boot.sh`。
+> 只读审阅，未修改代码。以下结论均为代码事实 + 设备实测，可逐条复现。
+
+### R2 — **已确认缺失：secondary cores 完全没停**
+
+`handle_exec()` 的跳转前序列（L553–L607）：
+
+```
+device_shutdown()            → syscore_shutdown()
+→ KPSS WDT re-arm            → msr daifset, #0xf        ← 只 mask 本核
+→ gic_cpu_if_down(0)         ← 只关本核 CPU interface
+→ flush staging 页           → 改 TTBR0_EL1 / TCR_EL1
+→ 跳 trampoline
+```
+
+代码事实：
+
+- `g_kexec.syms.smp_send_stop` 只在 `rd08_kexec_init()` 第 770 行 `kallsyms_lookup_name()` 赋了值，**全文没有任何调用点**。
+- `scripts/kexec-safe-boot.sh` 里也没有 `echo 0 > /sys/devices/system/cpu/cpuX/online` 之类的离线动作。
+- 设备实测：`/sys/devices/system/cpu/online = 0-3`，`/proc/kallsyms` 里 `smp_send_stop` 是 `T`（可解析）。
+
+后果：本核关 MMU 的同时，其余 3 个 A53 核仍在用**旧页表**（`TTBR1_EL1` 未改）、中断未 mask，继续执行调度器 / RCU 回调 / 中断处理。一旦它们访问到即将被新内核覆盖的物理页（例如 `0x58000000` 的 41 MB 镜像区），行为不可预测。
+
+**形态吻合**：这类故障是位置随机的挂死，不产生 panic，`ramoops` 里可能只有半行日志。
+
+**修法**：在 `daifset` 之前调用 `smp_send_stop()`（或逐个 `cpu_down` 并等待进入 WFI），并确认返回后再继续。ARM64 主线 `machine_kexec()` 正是这么做的。
+
+### R3 — 部分覆盖，但设备未复位
+
+`device_shutdown()` 会走到 PCIe / ath12k 的 shutdown 回调（可能把设备置 D3hot），但代码里没有 PERST、没有 `unbind`、没有 `reset-gpio` 操作。
+
+静态无法判定 Stage-2 `ath12k` probe 时会看到什么状态——**这条只能实测**（`lspci -nn` + `dmesg | grep ath12k`）。保留在风险清单里。
+
+### R4 — WDT 是保护措施，不是缺陷
+
+代码在 `device_shutdown()` 之后**无条件重新 arm** KPSS WDT（L567–569），超时沿用原厂 30 s。这是对的：Stage-2 若起不来，30 s 后硬复位回原厂，防砖。
+
+真正的风险是时间预算：Stage-2 要在 30 s 内完成解压 + 早期初始化 + 接管 WDT。6.18 + initramfs + overlay + uci-defaults 很可能超过。**表现与「内核挂死」完全一致**，排查时优先用飞行黑匣子（`0x57f00000`）区分。
+
+### 新增 R8 — trampoline 的 cache 顺序可能反向覆盖新内核
+
+`arm64_trampoline.S` 的 copy 完成后（L106–113）对目标区间执行 `dc civac`：
+
+```
+.Lflush_dst:
+    bic  x12, x12, x24
+.Lflush_line:
+    dc   civac, x12        ← clean + invalidate
+```
+
+`civac` 的 clean 语义是**把本行写回内存**。如果目标区（`0x58000000`，41 MB）存在 Stage-1 遗留的 dirty line，clean 会把**旧数据**写回，正好覆盖刚 copy 进去的新内核。
+
+注意：trampoline 在 copy 前已清 `SCTLR_EL1.C`（L48–55），但**已存在的 dirty line 不会因此消失**，只会在 eviction 时写回——而这里是被显式触发。
+
+**正确顺序**：copy 之前先对目标区间 `dc ivac`（invalidate only，丢弃旧数据），copy 之后再 `dc civac`。ARM64 主线 kexec 的 `__flush_dcache_area()` 之所以在 copy 前后都调用，就是这个原因。
+
+**概率**：取决于 Stage-1 是否在 `0x58000000` 一带留下 dirty line。该区在原厂 `System RAM` 内，被页缓存/网络栈用过的可能性不低。建议即使先修 R2，也一并调整这里。
+
+### 附带观察：MAIR_EL1 依赖原厂值
+
+`handle_exec()` 改 `TTCR_EL1` 时未备份/重设 `MAIR_EL1`。原厂值 `0xbbff440c0400`，其中 attr0 = `0x00`（Device-nGnRnE）。若 idmap 页表的 `AttrIndx` 指向 attr0，Normal 内存会走 Device 语义——能跑但极慢，且可能影响 trampoline 期间的访存合并。`docs/TECHNICAL_REVIEW.md` §3.2 已自行标注此疑点，此处仅确认它确实没被处理。
+
