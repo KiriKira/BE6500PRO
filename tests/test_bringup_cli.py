@@ -26,8 +26,9 @@ def main() -> None:
     script = pathlib.Path(sys.argv[1]).resolve()
     assert script.is_file(), f"Missing {script}"
 
-    # 1. Bytecode syntax check
-    py_compile.compile(str(script), doraise=True)
+    # 1. Bytecode syntax check (compile into temp file so host/__pycache__ stays clean)
+    with tempfile.NamedTemporaryFile(suffix=".pyc") as pf:
+        py_compile.compile(str(script), cfile=pf.name, doraise=True)
 
     # 2. --help CLI exit 0
     res = subprocess.run([sys.executable, str(script), "--help"], capture_output=True, text=True, check=False)

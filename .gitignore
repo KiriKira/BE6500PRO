@@ -5,3 +5,5 @@ dist/
 *.tmp
 openwrt/src/
 tests/bin/
+__pycache__/
+*.pyc
