@@ -89,7 +89,8 @@ uint64_t harness_va_to_pa(const void *va);
 static inline uint64_t arm64_read_sysreg_currentel(void) { return 1ULL << 2; }
 static inline uint64_t arm64_read_sctlr_el1(void) { return 0x30d0199dULL; }
 static inline uint64_t arm64_read_tcr_el1(void) { return 0x34b5d5193519ULL; }
-static inline uint64_t arm64_read_mair_el1(void) { return 0x000c0400bbff4400ULL; }
+/* Linux 5.4 MAIR: Attr0 nGnRnE, 1 nGnRE, 2 GRE, 3 Normal-NC, 4 Normal-WB (0xff), 5 Normal-WT */
+static inline uint64_t arm64_read_mair_el1(void) { return 0x0000bbff440c0400ULL; }
 static inline uint64_t arm64_read_ttbr0_el1(void) { return 0; }
 static inline uint64_t arm64_read_ttbr1_el1(void) { return 0; }
 static inline uint64_t arm64_read_mpidr_el1(void) { return 0x80000000ULL; }

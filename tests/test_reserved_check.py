@@ -31,6 +31,7 @@ FULL_RESERVED = [
     ("mlo_global_mem_0@4db00000", 0x4DB00000, 0x01100000),
     ("qcn9224_pcie1@51e00000", 0x51E00000, 0x03200000),
     ("rsvd_vendor@56200000", 0x56200000, 0x00100000),
+    ("kexec_trace_low@57f00000", 0x57F00000, 0x00001000),
     ("ramoops@7e000000", 0x7E000000, 0x00100000),
 ]
 
@@ -167,6 +168,13 @@ def main():
                   expect_ok=False)
     if "mlo_global" not in r.stderr:
         print("FAIL: expected 'mlo_global' flagged unprotected\nSTDERR:%s" % r.stderr)
+        sys.exit(1)
+
+    # Drop the fixed low flight-recorder page -> rejected (6.18 could reuse it).
+    r = run_check(loader, build_dtb([x for x in FULL_RESERVED if x[0] != "kexec_trace_low@57f00000"]),
+                  expect_ok=False)
+    if "flight_recorder" not in r.stderr:
+        print("FAIL: expected 'flight_recorder' flagged unprotected\nSTDERR:%s" % r.stderr)
         sys.exit(1)
 
     # GPT #7: node WITHOUT `no-map` must be rejected for required no-map regions.

@@ -27,6 +27,18 @@ static int g_copy_fail_at = -1;    /* fail the Nth (0-based) copy_from_user */
 static char g_last_log[512];
 static int g_failures;
 volatile unsigned long __cpu_online_mask = 1UL;
+/*
+ * EXEC / dry-run copies the trampoline into a staged page. One asm block
+ * defines both labels so their difference is a real size (two separate C
+ * arrays would make end - start undefined).
+ */
+__asm__(".section .rodata\n"
+        ".global rd08_arm64_trampoline_start\n"
+        "rd08_arm64_trampoline_start:\n"
+        ".space 256\n"
+        ".global rd08_arm64_trampoline_end\n"
+        "rd08_arm64_trampoline_end:\n"
+        ".previous\n");
 
 int printk(const char *fmt, ...)
 {

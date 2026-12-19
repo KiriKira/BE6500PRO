@@ -43,6 +43,7 @@ typedef signed long long int64_t;
 #define RD08_STAGE_SYSCORE        3U
 #define RD08_STAGE_GIC_DOWN       4U
 #define RD08_STAGE_BRANCH_TRAMP   5U
+#define RD08_STAGE_TRAMP_CACHE_CLEAN 6U /* MMU off, set/way clean of all caches running */
 #define RD08_STAGE_TRAMP_MMU_OFF  7U
 #define RD08_STAGE_TRAMP_COPIED   8U
 #define RD08_STAGE_TRAMP_JUMPING  9U
@@ -131,13 +132,17 @@ struct rd08_kexec_status {
  * IRQs masked and nobody pets the KPSS WDT, does the bite reset the board back
  * into stock firmware -- or does it land in Qualcomm download/crashdump mode?
  * Callers pre-allocate an owned 4 KiB trace page via RD08_KEXEC_IOC_ALLOC_TRACE
- * and persist its PA to disk before invoking this ioctl (the module never writes
- * unowned fixed-address stock RAM). Inside the ioctl, the module masks IRQs,
- * arms the KPSS WDT (BARK = bite - 1 s, BITE = bite_sec), and ONLY AFTER arming
- * succeeds stamps the owned trace page (stage RD08_STAGE_WDT_CANARY, canary_ts =
- * stamp), flushes it to DRAM, and spins. It returns only if NO bite arrived
- * within bite_sec + RD08_WDT_CANARY_GRACE_SEC: it then restores the WDT
- * registers, clears its owned trace page, and fails with -ETIMEDOUT.
+ * and persist its PA to disk before invoking this ioctl. Inside the ioctl, the
+ * module masks IRQs, runs one set/way clean of all caches (the trampoline's
+ * walk; a trap there fails before arming), arms the KPSS WDT (BARK = bite - 1 s,
+ * BITE = bite_sec), and ONLY AFTER arming succeeds stamps the owned page AND the
+ * fixed low page RD08_TRACE_LOW_PHYS_ADDR (stage RD08_STAGE_WDT_CANARY,
+ * canary_ts = stamp), flushes both to DRAM, and spins. Nothing else runs at that
+ * point, so borrowing the fixed page is safe; its survival is what the EXEC
+ * trampoline record depends on. It returns only if NO bite arrived within
+ * bite_sec + RD08_WDT_CANARY_GRACE_SEC: it then restores the WDT registers,
+ * clears the owned page, puts the fixed page's bytes back, and fails with
+ * -ETIMEDOUT.
  * Secondary CPUs must be offline (otherwise procd keeps petting from them).
  */
 #define RD08_WDT_CANARY_MAGIC     0x57444343U /* "CCDW" LE */

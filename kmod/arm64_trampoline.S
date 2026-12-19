@@ -60,7 +60,19 @@ rd08_arm64_trampoline_start:
 	 * copied kernel bytes, but also the ~358 KiB uncopied Image .bss /
 	 * init_pg_dir tail and all other RAM that Linux 6.18 touches before
 	 * enabling caches. Uses scratch registers x0..x12 only (x19..x25 kept).
+	 *
+	 * Record stage 6 first: if EL2 traps DC CISW there is no vector to take
+	 * it with the MMU off, and the board hangs until the WDT bites. Stage 6
+	 * (instead of 5 from the module) tells that hang apart from earlier ones.
+	 * The module flushed the record before branching here, so its line is
+	 * clean (or absent) and this non-cacheable store cannot be overwritten
+	 * by a later write-back; the set/way walk only invalidates it.
 	 */
+	cbz	x20, .Lsetway_begin
+	mov	w9, #6			/* RD08_STAGE_TRAMP_CACHE_CLEAN */
+	str	w9, [x20, #0x04]
+	dsb	sy
+.Lsetway_begin:
 	mrs	x0, clidr_el1
 	ubfx	x1, x0, #24, #3		/* LoC (bits [26:24]) */
 	lsl	x1, x1, #1		/* x1 = LoC * 2 */

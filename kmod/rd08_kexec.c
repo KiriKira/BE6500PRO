@@ -547,6 +547,106 @@ static void trace_update(struct rd08_kexec_trace *tr, uint32_t stage)
 	dsb_sy();
 }
 
+static int pa_in_fixed_trace_page(const void *va)
+{
+	uint64_t pa = arm64_va_to_pa_hw(va);
+	return pa != 0ULL && (pa & ~(PAGE_SIZE - 1ULL)) == RD08_TRACE_LOW_PHYS_ADDR;
+}
+
+/*
+ * The fixed low flight-recorder page (RD08_TRACE_LOW_PHYS_ADDR, 0x57f00000).
+ *
+ * After a WDT rollback the record has to survive a full STOCK boot before
+ * dump-log / wdt-canary-result can read it. Stock 5.4 allocates top-down at
+ * boot (0x7e100000 was observed overwritten with STACK_END_MAGIC), so a low
+ * page is much more likely to survive than the owned page, which the running
+ * stock kernel handed us at an arbitrary address. The 6.18 DTS keeps this page
+ * no-map as well.
+ *
+ * The page is NOT ours, so it is only written once nothing else in stock can
+ * run: EXEC after device_shutdown() + syscore_shutdown() with IRQs masked on
+ * the only online CPU, and the WDT canary after IRQs are masked and the WDT is
+ * armed (the canary puts the original bytes back if no bite arrives). Staged
+ * pages and segments never land on it (alloc_safe_page / is_safe_dst_range).
+ *
+ * Returns the page's linear-map VA (verified with AT S1E1R), or NULL.
+ */
+static __attribute__((noinline)) struct rd08_kexec_trace *map_fixed_trace(void)
+{
+	struct rd08_kexec_trace *fx;
+	uint64_t lin_off;
+	int stack_probe = 0;
+
+	if (!g_kexec.trace_va || !g_kexec.trace_pa)
+		return NULL;
+	lin_off = (uint64_t)(uintptr_t)g_kexec.trace_va - g_kexec.trace_pa;
+	fx = (struct rd08_kexec_trace *)(uintptr_t)(RD08_TRACE_LOW_PHYS_ADDR + lin_off);
+	if (arm64_va_to_pa_hw(fx) != RD08_TRACE_LOW_PHYS_ADDR)
+		return NULL;
+	/* Never scribble over the page holding our own code, state or stack:
+	 * the caller (handle_exec / handle_wdt_canary keep running after the
+	 * switch; noinline keeps the return address inside it), trace_update,
+	 * this function. The trampoline runs from its own staged copy. */
+	if (pa_in_fixed_trace_page(__builtin_return_address(0)) ||
+	    pa_in_fixed_trace_page((const void *)(uintptr_t)&trace_update) ||
+	    pa_in_fixed_trace_page((const void *)(uintptr_t)&map_fixed_trace) ||
+	    pa_in_fixed_trace_page(&g_kexec) ||
+	    pa_in_fixed_trace_page((const uint8_t *)&g_kexec + sizeof(g_kexec) - 1U) ||
+	    pa_in_fixed_trace_page(&stack_probe))
+		return NULL;
+	return fx;
+}
+
+/*
+ * Clean+invalidate every data/unified cache level up to LoC by set/way: the
+ * same walk the trampoline runs with the MMU off. The WDT canary runs it once
+ * (IRQs masked, one CPU) so a platform whose EL2 traps DC CISW shows up as a
+ * canary failure here, where the kernel can still report it, instead of as a
+ * silent hang inside the trampoline. Data-safe with caches on: clean happens
+ * before invalidate.
+ */
+static void rd08_dcache_clean_inval_all_setway(void)
+{
+	__asm__ volatile(
+		"	mrs	x0, clidr_el1\n"
+		"	ubfx	x1, x0, #24, #3\n"
+		"	lsl	x1, x1, #1\n"
+		"	cbz	x1, 5f\n"
+		"	mov	x2, xzr\n"
+		"1:	add	x3, x2, x2, lsr #1\n"
+		"	lsr	x4, x0, x3\n"
+		"	and	x4, x4, #7\n"
+		"	cmp	x4, #2\n"
+		"	b.lt	4f\n"
+		"	msr	csselr_el1, x2\n"
+		"	isb\n"
+		"	mrs	x4, ccsidr_el1\n"
+		"	and	x5, x4, #7\n"
+		"	add	x5, x5, #4\n"
+		"	ubfx	x6, x4, #3, #10\n"
+		"	clz	w7, w6\n"
+		"	ubfx	x8, x4, #13, #15\n"
+		"	mov	x9, x6\n"
+		"2:	mov	x10, x8\n"
+		"3:	lsl	x11, x9, x7\n"
+		"	orr	x11, x11, x2\n"
+		"	lsl	x12, x10, x5\n"
+		"	orr	x11, x11, x12\n"
+		"	dc	cisw, x11\n"
+		"	subs	x10, x10, #1\n"
+		"	b.ge	3b\n"
+		"	subs	x9, x9, #1\n"
+		"	b.ge	2b\n"
+		"4:	add	x2, x2, #2\n"
+		"	cmp	x2, x1\n"
+		"	b.lt	1b\n"
+		"5:	msr	csselr_el1, xzr\n"
+		"	dsb	sy\n"
+		"	isb\n"
+		: : : "x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7", "x8",
+		      "x9", "x10", "x11", "x12", "cc", "memory");
+}
+
 static long handle_exec(void)
 {
 	uint64_t mpidr, tramp_size;
@@ -556,7 +656,7 @@ static long handle_exec(void)
 	uint64_t pgd_idx, pmd_idx, sect_base, sect_attr;
 	uint64_t tcr, sctlr;
 	int is_dry_run = (g_kexec.boot.flags & RD08_BOOT_FLAG_DRY_RUN) != 0U;
-	struct rd08_kexec_trace *tr = NULL;
+	struct rd08_kexec_trace *tr = NULL, *tr_owned = NULL;
 	uint64_t trace_pa = 0;
 	struct rd08_alloc_node *n;
 	typedef void (*tramp_fn_t)(uint64_t copy_table_pa, uint64_t trace_pa, uint64_t entry_pa, uint64_t dtb_pa);
@@ -642,6 +742,35 @@ static long handle_exec(void)
 		}
 	}
 
+	/*
+	 * The owned trace page was allocated at SET_BOOT and the loader has
+	 * already put its PA into the stage-2 /memreserve/ and onto disk, so it
+	 * must not move now. Refuse (before allocating anything) if it collides
+	 * with the boot window or a segment.
+	 */
+	if (!g_kexec.trace_va || !g_kexec.trace_pa) {
+		printk(KERN_ERR "rd08_kexec: no owned trace page (SET_BOOT allocates it)\n");
+		return -EINVAL;
+	}
+	if (ranges_overlap(g_kexec.trace_pa, g_kexec.trace_pa + PAGE_SIZE,
+	                   g_kexec.boot.range_start, g_kexec.boot.range_end)) {
+		printk(KERN_ERR "rd08_kexec: trace page 0x%llx inside boot window; RESET and reload\n",
+		       (unsigned long long)g_kexec.trace_pa);
+		return -EBUSY;
+	}
+	{
+		uint32_t i;
+		for (i = 0; i < g_kexec.nr_segments; i++) {
+			uint64_t s0 = g_kexec.segments[i].dst_pa;
+			uint64_t s1 = s0 + g_kexec.segments[i].size;
+			if (ranges_overlap(g_kexec.trace_pa, g_kexec.trace_pa + PAGE_SIZE, s0, s1)) {
+				printk(KERN_ERR "rd08_kexec: trace page 0x%llx overlaps seg %u\n",
+				       (unsigned long long)g_kexec.trace_pa, i);
+				return -EFAULT;
+			}
+		}
+	}
+
 	/* Terminate copy table */
 	if (g_kexec.cur_table) {
 		g_kexec.cur_table[g_kexec.cur_table_idx].src_pa = 0;
@@ -689,22 +818,6 @@ static long handle_exec(void)
 	       (unsigned long long)pgd_pa,
 	       g_kexec.nr_pages);
 
-	if (ensure_owned_trace_page(g_kexec.min_dst_pa, g_kexec.max_dst_pa) != 0)
-		return -ENOMEM;
-
-	{
-		uint32_t i;
-		for (i = 0; i < g_kexec.nr_segments; i++) {
-			uint64_t s0 = g_kexec.segments[i].dst_pa;
-			uint64_t s1 = s0 + g_kexec.segments[i].size;
-			if (ranges_overlap(g_kexec.trace_pa, g_kexec.trace_pa + PAGE_SIZE, s0, s1)) {
-				printk(KERN_ERR "rd08_kexec: trace page 0x%llx overlaps seg %u\n",
-				       (unsigned long long)g_kexec.trace_pa, i);
-				return -EFAULT;
-			}
-		}
-	}
-
 	if (is_dry_run) {
 		uint32_t en = 0, sts = 0, bark = 0, bite = 0;
 
@@ -719,10 +832,12 @@ static long handle_exec(void)
 			       (unsigned long long)g_kexec.syms.__ioremap);
 		}
 
-		printk(KERN_INFO "rd08_kexec: dry-run cpu_online_mask=0x%lx kexec_in_progress=0x%llx owned_trace_pa=0x%llx\n",
+		printk(KERN_INFO "rd08_kexec: dry-run cpu_online_mask=0x%lx kexec_in_progress=0x%llx owned_trace_pa=0x%llx fixed_trace_pa=0x%llx usable=%d\n",
 		       (unsigned long)__cpu_online_mask,
 		       (unsigned long long)g_sym_kexec_in_progress,
-		       (unsigned long long)g_kexec.trace_pa);
+		       (unsigned long long)g_kexec.trace_pa,
+		       (unsigned long long)RD08_TRACE_LOW_PHYS_ADDR,
+		       map_fixed_trace() != NULL);
 		free_pages((unsigned long)(uintptr_t)tramp_va, 0);
 		free_pages((unsigned long)(uintptr_t)pgd_va, 0);
 		free_pages((unsigned long)(uintptr_t)pmd_va, 0);
@@ -775,6 +890,10 @@ static long handle_exec(void)
 		tr->pgd_pa = pgd_pa;
 		tr->sctlr_el1 = arm64_read_sctlr_el1();
 		tr->tcr_el1 = arm64_read_tcr_el1();
+		/* EXEC records reuse canary_ts as a session id: the owned trace PA,
+		 * which the loader also writes to last_trace_pa. dump-log matches
+		 * the two to tell this attempt from a stale record. */
+		tr->canary_ts = trace_pa;
 		trace_update(tr, RD08_STAGE_EXEC_ENTER);
 	}
 
@@ -805,6 +924,26 @@ static long handle_exec(void)
 
 	/* Mask all interrupts & disable GIC CPU interface */
 	__asm__ volatile("msr daifset, #0xf" : : : "memory");
+
+	/*
+	 * Point of no return: device_shutdown() and syscore_shutdown() are done,
+	 * IRQs are masked and this is the only online CPU. Nothing in stock can
+	 * use the fixed low page any more, so from here on (and in the
+	 * trampoline) record into it; it is the copy most likely to survive the
+	 * stock boot after a rollback. The owned page keeps getting the module's
+	 * remaining stages too.
+	 */
+	{
+		struct rd08_kexec_trace *fx = map_fixed_trace();
+
+		if (fx && tr) {
+			memcpy(fx, tr, sizeof(*fx));
+			tr_owned = tr;
+			tr = fx;
+			trace_pa = RD08_TRACE_LOW_PHYS_ADDR;
+		}
+	}
+	trace_update(tr_owned, RD08_STAGE_GIC_DOWN);
 	trace_update(tr, RD08_STAGE_GIC_DOWN);
 	if (g_kexec.syms.gic_cpu_if_down)
 		((void (*)(int))(uintptr_t)g_kexec.syms.gic_cpu_if_down)(0);
@@ -837,6 +976,11 @@ static long handle_exec(void)
 		"isb\n"
 		: : "r"(tcr) : "memory");
 
+	if (tr_owned) {
+		tr_owned->sctlr_el1 = sctlr;
+		tr_owned->tcr_el1 = tcr;
+		trace_update(tr_owned, RD08_STAGE_BRANCH_TRAMP);
+	}
 	if (tr) {
 		tr->sctlr_el1 = sctlr;
 		tr->tcr_el1 = tcr;
@@ -925,7 +1069,8 @@ static inline uint64_t rd08_read_cntvct(void)
  */
 static long handle_wdt_canary(const struct rd08_kexec_wdt_canary *req)
 {
-	struct rd08_kexec_trace *tr = NULL;
+	struct rd08_kexec_trace *tr = NULL, *fx = NULL;
+	struct rd08_kexec_trace fx_saved;
 	uint32_t orig_en = 0, orig_sts = 0, orig_bark = 0, orig_bite = 0;
 	uint32_t bite_ticks, bark_ticks, en_after;
 	uint64_t mpidr, cntfrq, deadline, daif;
@@ -972,9 +1117,12 @@ static long handle_wdt_canary(const struct rd08_kexec_wdt_canary *req)
 	bark_ticks = (req->bite_sec - 1U) * RD08_WDT_TICKS_PER_SEC;
 	printk(KERN_EMERG "rd08_kexec: WDT CANARY: masking IRQs, arming KPSS WDT bite=%us trace_pa=0x%llx (was EN=0x%x BARK=0x%x BITE=0x%x); expect reset to STOCK\n",
 	       req->bite_sec, (unsigned long long)g_kexec.trace_pa, orig_en, orig_bark, orig_bite);
+	printk(KERN_EMERG "rd08_kexec: WDT CANARY: first a DC CISW (set/way) probe before arming; if the log stops here, set/way traps and the trampoline cache clean would hang\n");
 
 	__asm__ volatile("mrs %0, daif" : "=r"(daif));
 	__asm__ volatile("msr daifset, #0xf" : : : "memory");
+	/* Same set/way walk as the trampoline; a trap here fails before arming. */
+	rd08_dcache_clean_inval_all_setway();
 	en_after = arm_kpss_watchdog_mapped(wdt_base, orig_en, bark_ticks, bite_ticks);
 
 	if (en_after & 1U) {
@@ -995,16 +1143,37 @@ static long handle_wdt_canary(const struct rd08_kexec_wdt_canary *req)
 		inline_flush_dcache_range(tr, sizeof(*tr));
 		dsb_sy();
 
+		/*
+		 * Stamp the fixed low page too (IRQs masked, WDT armed, one CPU):
+		 * it is what the EXEC trampoline records into, so its survival
+		 * across this reset is the thing worth measuring. Original bytes
+		 * go back if no bite arrives.
+		 */
+		fx = map_fixed_trace();
+		if (fx) {
+			memcpy(&fx_saved, fx, sizeof(fx_saved));
+			memcpy(fx, tr, sizeof(*fx));
+			dsb_sy();
+			inline_flush_dcache_range(fx, sizeof(*fx));
+			dsb_sy();
+		}
+
 		deadline = rd08_read_cntvct() +
 			   cntfrq * (uint64_t)(req->bite_sec + RD08_WDT_CANARY_GRACE_SEC);
 		while ((int64_t)(rd08_read_cntvct() - deadline) < 0)
 			__asm__ volatile("yield" : : : "memory");
 
-		/* No bite arrived: clear our owned trace stamp before returning. */
+		/* No bite arrived: clear our stamps / restore the borrowed bytes. */
 		memset(tr, 0, sizeof(*tr));
 		dsb_sy();
 		inline_flush_dcache_range(tr, sizeof(*tr));
 		dsb_sy();
+		if (fx) {
+			memcpy(fx, &fx_saved, sizeof(*fx));
+			dsb_sy();
+			inline_flush_dcache_range(fx, sizeof(*fx));
+			dsb_sy();
+		}
 	}
 
 	/* Still alive: the bite never came. Restore WDT registers and report it. */

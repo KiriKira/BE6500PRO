@@ -10,6 +10,7 @@ AUTO_ENABLED_FLAG="$STATE_DIR/auto_boot_enabled"
 AUTO_DISABLED_FLAG="$STATE_DIR/auto_boot_disabled"
 LAST_BOOT_LOG="$STATE_DIR/last_boot.log"
 LAST_TRACE_PA_FILE="$STATE_DIR/last_trace_pa"
+FIXED_TRACE_PA="0x57f00000"	# RD08_TRACE_LOW_PHYS_ADDR
 WDT_CANARY_FLAG="$STATE_DIR/wdt_canary"
 WDT_CANARY_META="$STATE_DIR/wdt_canary.meta"
 KEXEC_DEV="${KEXEC_DEV:-/dev/rd08_kexec}"
@@ -118,12 +119,17 @@ on_exit_check() {
 # this shell is killed (-9) or wedged. Covers the window where a quiesce step
 # sleeps and the stock kernel keeps petting the HW WDT (the Trial #2 class of
 # hang). A successful kexec tears down this whole kernel, so the timer vanishes.
+# The dead-man fires only when something already wedged, so it must not block
+# on the thing that wedged: sync runs in the background with a 5 s budget (a
+# UBIFS/flash stall leaves it in D state forever), then sysrq-b restarts
+# without device_shutdown(). `reboot -f -n` is the fallback; plain
+# `reboot -f` would sync() again (BusyBox skips that only with -n).
 start_deadman() {
 	[ "$DEADMAN_SEC" -gt 0 ] 2>/dev/null || return 0
 	if command -v setsid >/dev/null 2>&1; then
-		setsid sh -c "sleep $DEADMAN_SEC; sync; reboot -f; sleep 2; echo b > /proc/sysrq-trigger 2>/dev/null" </dev/null >/dev/null 2>&1 &
+		setsid sh -c "sleep $DEADMAN_SEC; sync & sleep 5; echo b > /proc/sysrq-trigger 2>/dev/null; sleep 2; reboot -f -n" </dev/null >/dev/null 2>&1 &
 	else
-		( sleep "$DEADMAN_SEC"; sync; reboot -f; sleep 2; echo b > /proc/sysrq-trigger 2>/dev/null ) </dev/null >/dev/null 2>&1 &
+		( sleep "$DEADMAN_SEC"; sync & sleep 5; echo b > /proc/sysrq-trigger 2>/dev/null; sleep 2; reboot -f -n ) </dev/null >/dev/null 2>&1 &
 	fi
 	DEADMAN_PID="$!"
 	DEADMAN_T0="$(uptime_s)"
@@ -334,7 +340,7 @@ cmd_wdt_canary() {
 	echo "armed $(date +%s) boot_id=$(current_boot_id) bite=${sec}s" > "$WDT_CANARY_FLAG"
 	sync
 	log "WDT canary: allocating owned trace page, masking IRQs on CPU0, and letting KPSS WDT bite in ${sec}s."
-	log "  PASS: warm reset into STOCK with owned canary page surviving -> run: $0 wdt-canary-result"
+	log "  PASS: warm reset into STOCK with the canary stamp surviving (fixed low page and/or owned page) -> run: $0 wdt-canary-result"
 	log "  FAIL/INCONCLUSIVE: hangs (download mode -> power-cycle) or trace lost -> do NOT boot-once"
 	sync
 	"$loader" --wdt-canary "$sec" --canary-file "$WDT_CANARY_META" || rc=$?
@@ -358,10 +364,25 @@ cmd_wdt_canary() {
 	return 1
 }
 
+# canary_stamp_ok <ramoops-dump --dump-trace output> <meta stamp> <armed ts>:
+# true if the record is a WDT_CANARY whose stamp is this canary's.
+canary_stamp_ok() {
+	local out="$1" stamp="$2" armed="$3" ts
+	echo "$out" | grep -q 'WDT_CANARY' || return 1
+	ts="$(echo "$out" | sed -n 's/.*canary_ts *: *\([0-9][0-9]*\).*/\1/p' | head -n 1)"
+	[ -n "$ts" ] || return 1
+	if [ -n "$stamp" ]; then
+		[ "$ts" = "$stamp" ]
+	else
+		[ -n "$armed" ] && [ "$ts" -ge "$armed" ] 2>/dev/null && [ "$((ts - armed))" -le 120 ]
+	fi
+}
+
 cmd_wdt_canary_result() {
 	local dumper="$BOOT_DIR/ramoops-dump"
 	local ko="$BOOT_DIR/rd08_kexec.ko"
-	local loaded_here=0 out="" armed_boot="" armed_ts="" meta_pa="" meta_stamp="" ts="" verdict="" now_boot
+	local loaded_here=0 out_fixed="" out_owned="" armed_boot="" armed_ts="" meta_pa="" meta_stamp="" verdict="" now_boot
+	local fixed_ok=no owned_ok=no
 
 	if [ ! -f "$WDT_CANARY_FLAG" ]; then
 		echo "No pending WDT canary ($WDT_CANARY_FLAG missing)." >&2
@@ -396,22 +417,35 @@ cmd_wdt_canary_result() {
 		meta_stamp="$(sed -n 's/.*stamp=\([0-9][0-9]*\).*/\1/p' "$WDT_CANARY_META" | head -n 1)"
 	fi
 
-	if [ -n "$meta_pa" ] && [ -x "$dumper" ] && [ -f "$ko" ]; then
+	# The module stamps two copies: the fixed low page (what EXEC's final
+	# stages and the trampoline record into, so its survival is what matters)
+	# and the owned page it allocated (arbitrary PA).
+	if [ -x "$dumper" ] && [ -f "$ko" ]; then
 		if ! lsmod 2>/dev/null | grep -q '^rd08_kexec '; then
 			insmod "$ko" 2>/dev/null && loaded_here=1 || true
 		fi
-		out="$("$dumper" --kexec-dev "$KEXEC_DEV" --addr "$meta_pa" --dump-trace 2>&1)" || true
-		echo "$out"
+		out_fixed="$("$dumper" --kexec-dev "$KEXEC_DEV" --addr "$FIXED_TRACE_PA" --dump-trace 2>&1)" || true
+		echo "--- fixed low page $FIXED_TRACE_PA ---"
+		echo "$out_fixed"
+		if [ -n "$meta_pa" ]; then
+			out_owned="$("$dumper" --kexec-dev "$KEXEC_DEV" --addr "$meta_pa" --dump-trace 2>&1)" || true
+			echo "--- owned page $meta_pa ---"
+			echo "$out_owned"
+		fi
 		[ "$loaded_here" = "1" ] && rmmod rd08_kexec 2>/dev/null || true
 	fi
+	canary_stamp_ok "$out_fixed" "$meta_stamp" "$armed_ts" && fixed_ok=yes
+	[ -n "$meta_pa" ] && canary_stamp_ok "$out_owned" "$meta_stamp" "$armed_ts" && owned_ok=yes
 
-	ts="$(echo "$out" | sed -n 's/.*canary_ts *: *\([0-9][0-9]*\).*/\1/p' | head -n 1)"
 	echo "CHECK: rebooted=yes (boot_id changed)"
-	if echo "$out" | grep -q 'WDT_CANARY' && [ -n "$ts" ] &&
-	   { { [ -n "$meta_stamp" ] && [ "$ts" = "$meta_stamp" ]; } ||
-	     { [ -z "$meta_stamp" ] && [ -n "$armed_ts" ] && [ "$ts" -ge "$armed_ts" ] 2>/dev/null && [ "$((ts - armed_ts))" -le 120 ]; }; }; then
+	if [ "$fixed_ok" = "yes" ] || [ "$owned_ok" = "yes" ]; then
 		verdict="PASS-warm-reset"
-		echo "CHECK: ram_preserved=yes (owned page ${meta_pa} survived with matching stamp=${ts})"
+		echo "CHECK: ram_preserved=yes fixed($FIXED_TRACE_PA)=$fixed_ok owned(${meta_pa:-none})=$owned_ok stamp=${meta_stamp:-unknown}"
+		if [ "$fixed_ok" != "yes" ]; then
+			echo "WARNING: only the owned page kept the stamp; the fixed low page that EXEC's final stages and the"
+			echo "         trampoline record into did not survive this stock boot, so a real EXEC hang may leave only"
+			echo "         the owned page's record (stages up to BRANCH_TRAMP)."
+		fi
 		echo "CHECK: wdt_bite_confirmed=warm-reset-after-arm (stock 5.4 exposes no hardware reset-reason register)"
 		echo "RESULT: PASS (warm reset confirmed) - board warm-reset back into stock ($(uname -r)) AFTER IRQs masked & WDT armed."
 		mv "$WDT_CANARY_FLAG" "$WDT_CANARY_FLAG.done" 2>/dev/null || true
@@ -422,7 +456,7 @@ cmd_wdt_canary_result() {
 	fi
 
 	verdict="INCONCLUSIVE"
-	echo "CHECK: ram_preserved=no (owned page ${meta_pa:-unknown} did not retain matching WDT_CANARY stamp)"
+	echo "CHECK: ram_preserved=no (neither the fixed page $FIXED_TRACE_PA nor the owned page ${meta_pa:-unknown} kept a matching WDT_CANARY stamp)"
 	echo "CHECK: wdt_bite_confirmed=no (cannot distinguish a WDT bite from a manual cold power-cycle or unrelated reset)"
 	echo "RESULT: INCONCLUSIVE - board rebooted into stock ($(uname -r)), but no post-arm warm-reset proof survived."
 	echo "        Do NOT treat this as a safety endorsement for boot-once."
@@ -698,7 +732,7 @@ cmd_disable_auto() {
 cmd_dump_log() {
 	local dumper="$BOOT_DIR/ramoops-dump"
 	local ko="$BOOT_DIR/rd08_kexec.ko"
-	local loaded_here=0
+	local loaded_here=0 saved_trace_pa="" fixed_out="" fixed_sess=""
 
 	if [ ! -c /dev/rd08_kexec ] && [ -f "$ko" ]; then
 		if ! lsmod 2>/dev/null | grep -q '^rd08_kexec '; then
@@ -707,15 +741,31 @@ cmd_dump_log() {
 	fi
 
 	echo "================================================================"
-	echo "1. KEXEC FLIGHT RECORDER (owned trace_pa primary / 0x7e100000 legacy)"
+	echo "1. KEXEC FLIGHT RECORDER (fixed $FIXED_TRACE_PA / owned last_trace_pa / 0x7e100000 legacy)"
 	echo "================================================================"
 	if [ -x "$dumper" ]; then
+		saved_trace_pa=""
 		if [ -f "$LAST_TRACE_PA_FILE" ]; then
 			saved_trace_pa="$(head -n 1 "$LAST_TRACE_PA_FILE" 2>/dev/null | tr -d ' \r\n')"
-			if [ -n "$saved_trace_pa" ]; then
-				"$dumper" --kexec-dev "$KEXEC_DEV" --addr "$saved_trace_pa" --dump-trace || true
+		fi
+		# Final EXEC stages (after device/syscore shutdown) and the trampoline
+		# record into the fixed low page; its session id is the owned PA.
+		echo "--- fixed low page $FIXED_TRACE_PA (final EXEC + trampoline stages) ---"
+		fixed_out="$("$dumper" --kexec-dev "$KEXEC_DEV" --addr "$FIXED_TRACE_PA" --dump-trace 2>&1)" || true
+		echo "$fixed_out"
+		fixed_sess="$(echo "$fixed_out" | sed -n 's/.*session *: *\(0x[0-9a-fA-F]*\).*/\1/p' | head -n 1)"
+		if [ -n "$fixed_sess" ] && [ -n "$saved_trace_pa" ]; then
+			if [ "$fixed_sess" = "$saved_trace_pa" ]; then
+				echo "session: matches last_trace_pa ($saved_trace_pa): record is consistent with the last EXEC attempt"
+			else
+				echo "session: $fixed_sess != last_trace_pa $saved_trace_pa: STALE record from an older attempt"
 			fi
 		fi
+		if [ -n "$saved_trace_pa" ]; then
+			echo "--- owned page $saved_trace_pa (EXEC stages up to BRANCH_TRAMP) ---"
+			"$dumper" --kexec-dev "$KEXEC_DEV" --addr "$saved_trace_pa" --dump-trace || true
+		fi
+		echo "--- legacy page 0x7e100000 ---"
 		"$dumper" --kexec-dev "$KEXEC_DEV" --dump-trace || true
 	else
 		echo "(missing $dumper)"

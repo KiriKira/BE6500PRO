@@ -91,7 +91,7 @@
    ```sh
    sh /data/other/openwrt-boot/kexec-safe-boot.sh dump-log
    ```
-   注：`boot-once` 会把 `[loader] step 1..4` 过程日志持久化写入 `/data/other_vol/openwrt/state/last_boot.log`，`dump-log` 会依次展示 `0x57f00000` 主黑匣子、`0x7e100000` 回退黑匣子、`last_boot.log`、`ramoops` 及 `last_618_*.log`。
+   注：`boot-once` 会把 `[loader] step 1..4` 过程日志持久化写入 `/data/other_vol/openwrt/state/last_boot.log`，`dump-log` 会依次展示 `0x57f00000` 固定低地址主黑匣子（附 session 与 `last_trace_pa` 的匹配结论）、模块自有页（`last_trace_pa`）、`0x7e100000` 回退黑匣子、`last_boot.log`、`ramoops` 及 `last_618_*.log`。
 5. **Step 5 — Flight Recorder Stage 故障速查与隔离参数**
 
 | `dump-log` 黑匣子卡住阶段 | 定位结论 | 下一步隔离排查参数 |

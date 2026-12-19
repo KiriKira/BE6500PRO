@@ -28,6 +28,7 @@ static const char *stage_name(uint32_t stage)
 	case RD08_STAGE_SYSCORE:       return "SYSCORE (inside syscore_shutdown)";
 	case RD08_STAGE_GIC_DOWN:      return "GIC_DOWN (IRQ masked / gic_cpu_if_down)";
 	case RD08_STAGE_BRANCH_TRAMP:  return "BRANCH_TRAMP (about to branch to tramp_pa)";
+	case RD08_STAGE_TRAMP_CACHE_CLEAN: return "TRAMP_CACHE_CLEAN (MMU off, set/way clean of all caches)";
 	case RD08_STAGE_TRAMP_MMU_OFF: return "TRAMP_MMU_OFF (MMU & caches disabled)";
 	case RD08_STAGE_TRAMP_COPIED:  return "TRAMP_COPIED (segments copied & flushed)";
 	case RD08_STAGE_TRAMP_JUMPING: return "TRAMP_JUMPING (branching to new Linux Image)";
@@ -51,12 +52,14 @@ static const char *stage_hint(const struct rd08_kexec_trace *tr)
 		return "Hung in gic_cpu_if_down() or dcache flush / idmap install.";
 	case RD08_STAGE_BRANCH_TRAMP:
 		return "Failed right on branching to tramp_pa or disabling SCTLR.M (check TTBR0 idmap / WXN).";
+	case RD08_STAGE_TRAMP_CACHE_CLEAN:
+		return "Hung in the trampoline's set/way cache clean (DC CISW trapped by EL2?). The WDT canary runs the same walk first.";
 	case RD08_STAGE_TRAMP_MMU_OFF:
 		return "Entered MMU-off trampoline, faulted mid-copy (check copy_table PAs / overlap).";
 	case RD08_STAGE_TRAMP_COPIED:
 		return "Copy loop finished, stopped before final trace flush.";
 	case RD08_STAGE_WDT_CANARY:
-		return "Owned canary page survived warm reset after IRQs masked + WDT armed (cold power-cycle excluded; stock 5.4 exposes no hardware reset-reason register).";
+		return "Canary stamp survived a warm reset that came after IRQs were masked, the set/way probe passed and the WDT was armed (stock 5.4 exposes no hardware reset-reason register).";
 	case RD08_STAGE_TRAMP_JUMPING:
 		if (tr->kernel_magic == 0x644d5241U && tr->dtb_magic == 0xedfe0dd0U)
 			return "Trampoline verified Image ('ARMd') + DTB (0xd00dfeed) and entered Linux 6.18; check ramoops or preinit/diag logs.";
@@ -125,6 +128,9 @@ static int print_trace_struct(const struct rd08_kexec_trace *tr, uint64_t addr)
 	printf("  kernel_magic : 0x%08x\n", tr->kernel_magic);
 	printf("  dtb_magic    : 0x%08x\n", tr->dtb_magic);
 	printf("  canary_ts    : %llu\n", (unsigned long long)tr->canary_ts);
+	if (tr->stage >= RD08_STAGE_EXEC_ENTER && tr->stage <= RD08_STAGE_TRAMP_JUMPING)
+		printf("  session      : 0x%llx (owned trace PA of that EXEC attempt; compare last_trace_pa)\n",
+		       (unsigned long long)tr->canary_ts);
 	printf("  hint         : %s\n", stage_hint(tr));
 	return 0;
 }

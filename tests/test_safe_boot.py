@@ -126,8 +126,9 @@ def main() -> None:
         assert "for pass in userpd pci root" in q, "remoteproc stop must be PD-ordered"
         assert q.index("/sys/class/remoteproc") < q.index("rmmod_list qca_nss_ppe_bridge_mgr"), \
             "NSS/PPE teardown should come last"
-        assert "sync; reboot -f; sleep 2; echo b > /proc/sysrq-trigger" in text, \
-            "dead-man must sync + reboot -f before sysrq b"
+        assert "sync & sleep 5; echo b > /proc/sysrq-trigger 2>/dev/null; sleep 2; reboot -f -n" in text, \
+            "dead-man must bound sync (background + 5 s), then sysrq b, then reboot -f -n"
+        assert "sync; reboot -f;" not in text, "dead-man must not block on a foreground sync"
         assert 'deadman_report "quiesce done"' in text, "dead-man budget report missing"
         assert "[rd08-kexec +$(uptime_s)s]" in text, "log lines must carry uptime stamps"
 
@@ -189,8 +190,45 @@ def main() -> None:
         res = run_safe_boot(script, "wdt-canary-result", canary_env)
         assert res.returncode == 0 and "RESULT: PASS (warm reset confirmed)" in res.stdout, res.stdout + res.stderr
         assert "--addr 0x56412000" in res.stdout, res.stdout
-        assert "CHECK: ram_preserved=yes" in res.stdout, res.stdout
+        assert "--addr 0x57f00000" in res.stdout, res.stdout
+        assert "CHECK: ram_preserved=yes fixed(0x57f00000)=yes owned(0x56412000)=yes" in res.stdout, res.stdout
+        assert "WARNING: only the owned page" not in res.stdout, res.stdout
         assert not flag.exists() and "result PASS-warm-reset" in done.read_text(encoding="utf-8")
+
+        # Stamp only in one of the two copies (fixed low page / owned page).
+        def page_dumper(stamps):
+            body = "#!/bin/sh\necho \"dumper $*\"\ncase \"$*\" in\n"
+            for addr, ts in stamps.items():
+                body += ("*\"--addr %s \"*) echo '  stage        : 15 WDT_CANARY (bite test)'; "
+                         "echo '  canary_ts    : %s' ;;\n" % (addr, ts))
+            body += "*) echo 'no RD8T magic'; exit 3 ;;\nesac\n"
+            dumper.write_text(body, encoding="utf-8")
+            dumper.chmod(0o755)
+
+        def arm_again():
+            flag.write_text("armed 1700000000 boot_id=00000000-0000-0000-0000-000000000000 bite=10s\n",
+                            encoding="utf-8")
+            meta.write_text("trace_pa=0x56412000 stamp=1700000001\n", encoding="utf-8")
+
+        page_dumper({"0x57f00000": "1700000001"})
+        arm_again()
+        res = run_safe_boot(script, "wdt-canary-result", canary_env)
+        assert res.returncode == 0 and "RESULT: PASS" in res.stdout, res.stdout + res.stderr
+        assert "fixed(0x57f00000)=yes owned(0x56412000)=no" in res.stdout, res.stdout
+        assert "WARNING: only the owned page" not in res.stdout, res.stdout
+
+        page_dumper({"0x56412000": "1700000001"})
+        arm_again()
+        res = run_safe_boot(script, "wdt-canary-result", canary_env)
+        assert res.returncode == 0 and "RESULT: PASS" in res.stdout, res.stdout + res.stderr
+        assert "fixed(0x57f00000)=no owned(0x56412000)=yes" in res.stdout, res.stdout
+        assert "WARNING: only the owned page" in res.stdout, res.stdout
+
+        # A stale WDT_CANARY record from an older canary run must not count.
+        page_dumper({"0x57f00000": "1600000000"})
+        arm_again()
+        res = run_safe_boot(script, "wdt-canary-result", canary_env)
+        assert res.returncode == 2 and "RESULT: INCONCLUSIVE" in res.stdout, res.stdout + res.stderr
 
         res = run_safe_boot(script, "status", canary_env)
         assert "WDT_CANARY=DONE" in res.stdout, res.stdout
@@ -204,7 +242,24 @@ def main() -> None:
         assert res.returncode == 2 and "RESULT: INCONCLUSIVE" in res.stdout, res.stdout + res.stderr
         assert "result INCONCLUSIVE" in done.read_text(encoding="utf-8")
 
-    print("safe-boot state machine tests passed (7 cases)")
+        # 8. dump-log reads the fixed low page first and matches its session id
+        #    (the owned PA of that EXEC attempt) against last_trace_pa.
+        dumper.write_text(
+            "#!/bin/sh\necho \"dumper $*\"\ncase \"$*\" in\n"
+            "*\"--addr 0x57f00000 \"*) echo '  stage        : 7 TRAMP_MMU_OFF'; "
+            "echo '  session      : 0x5a001000 (owned trace PA of that EXEC attempt; compare last_trace_pa)' ;;\n"
+            "esac\n", encoding="utf-8")
+        (state_dir / "last_trace_pa").write_text("0x5a001000\n", encoding="utf-8")
+        res = run_safe_boot(script, "dump-log", canary_env)
+        assert "--addr 0x57f00000 --dump-trace" in res.stdout, res.stdout + res.stderr
+        assert "--addr 0x5a001000 --dump-trace" in res.stdout, res.stdout
+        assert "session: matches last_trace_pa" in res.stdout, res.stdout
+        assert res.stdout.index("--addr 0x57f00000") < res.stdout.index("--addr 0x5a001000"), res.stdout
+        (state_dir / "last_trace_pa").write_text("0x5b002000\n", encoding="utf-8")
+        res = run_safe_boot(script, "dump-log", canary_env)
+        assert "STALE record from an older attempt" in res.stdout, res.stdout
+
+    print("safe-boot state machine tests passed (8 cases)")
 
 
 if __name__ == "__main__":

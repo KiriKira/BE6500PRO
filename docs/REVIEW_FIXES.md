@@ -202,3 +202,23 @@ kexec 不走 reboot notifier。如果 WDT 咬复位时高通 download（crashdum
 8. **`reserved-memory` 严格校验 `no-map` 与准确必保表（P2）**：`fdt_collect_reserved_ex()` 采集 `no-map`/`reusable` 属性并拒绝缺少 `no-map` 或带 `reusable` 的节点；移除 disabled `qcn9224_pcie0`（原表 82 MiB 笔误）与动态 `dma_pool1@1` 固定地址假设，DTS 精确保留 `mlo_global_mem_0@4db00000` + `qcn9224_pcie1@51e00000` + `rsvd_vendor@56200000` + `ramoops@7e000000`。
 9. **Wi-Fi `board-2.bin` 补齐 `BD_IE_REGDB` 支持（P2）**：`ath12k-board2.py` 新增 `--regdb` / `lookup-regdb` / `extract-regdb`，`apply-rd08-port.sh` 优先封装 `openwrt/wifi-board/regdb-xiaomi_be6500-pro.bin`，缺省时自动从上游 `board-xiaomi_be6500.*` 提取 `BD_IE_REGDB` 封装进 `board-2.bin`。
 10. **杂项修复**：修正 `stage_segment()` 首个段起点高于 `boot.range_start` 时覆写 `min_dst_pa` 的 Bug；`RD08_WDT_TICKS_PER_SEC` 对齐实机 `sleep_clk = 32000 Hz`；移除已被取代的 `docs/KEXEC_RISK_FROM_REVERSE_ENGINEERING.md` 并修正 `UBOOT_REVERSE_ENGINEERING.md` 三处事实笔误。
+
+## 10. PR #3 review 后续修复
+
+针对 PR #3 的 review 结论补修如下。本节修订 §9 第 2、4、6 条的部分做法。
+
+1. **CI 阻塞：kmod harness（Blocker）**：PR #2 引入的 harness `MAIR_EL1` mock 常量写错（Attr4 不是 `0xff`），dry-run 在 4 核在线时被误判失败。现改为 Linux 5.4 实际值 `0x0000bbff440c0400`。dry-run 路径因此不再是死代码，链接需要 `rd08_arm64_trampoline_start/end`。harness 用同一个 asm 块定义这两个符号：分属两个对象时 `end - start` 是 UB，`tramp_size` 校验会失败。
+2. **黑匣子改为双写：自有页 + 固定低地址页（P1，修订 §9.2）**：只用自有页时，WDT 回滚后的原厂启动很可能覆写这个任意 PA 的页（原厂 5.4 自顶向下分配，曾实测 `0x7e100000` 被 `STACK_END_MAGIC` 覆盖）。这样 `dump-log` 读不到记录，`wdt-canary-result` 也大多只能给出 INCONCLUSIVE。§5 当初建议「分配页 + /memreserve」，但 `/memreserve/` 只在 6.18 里生效，挡不住原厂重启，这个建议本身不完整。现在的做法：
+   * `EXEC` 在 `device_shutdown()` + `syscore_shutdown()` 之后、IRQ 已屏蔽且只剩一个在线 CPU 时，把记录复制到 `0x57f00000`，之后的阶段和 trampoline 都写这一页；自有页继续记录到 `BRANCH_TRAMP`。写之前用 `AT S1E1R` 确认线性映射，并确认该页不含模块自己的代码、`g_kexec` 或当前栈；任一条件不满足就只写自有页。dry-run 打印 `fixed_trace_pa=... usable=0/1`。
+   * EXEC 记录的 `canary_ts` 改作 session id，取值为自有页 PA，与 loader 写的 `last_trace_pa` 相同。`ramoops-dump` 打印 `session`；`dump-log` 先读固定页，并判断记录属于本次尝试还是旧记录（STALE），然后读自有页，最后读 legacy 页。
+   * `WDT_CANARY` 在武装 WDT 后同时盖章自有页和固定页；固定页的原内容先保存，未发生 bite 时写回。`wdt-canary-result` 两页都读：任一页的 stamp 匹配即 PASS，并给出 `fixed=yes/no owned=yes/no`；只有自有页保留时打印 WARNING，因为真实 EXEC 卡死时最关键的是固定页。
+   * 6.18 DTS 恢复 `kexec_trace_low@57f00000` `no-map`；loader 必保表恢复 `flight_recorder`；`test_reserved_check.py` 增加缺页即拒绝的用例。
+3. **EXEC 的 trace 页处理（Low）**：自有页的 PA 在 `SET_BOOT` 之后已写进 Stage-2 `/memreserve/` 和磁盘，`EXEC` 不再重新分配，只做检查：无页返回 `-EINVAL`，与 boot window 重叠返回 `-EBUSY`，与段重叠返回 `-EFAULT`。检查放在分配 trampoline/页表之前，错误路径不再泄漏 3 个页。
+4. **loader 的 DTB 尺寸余量（Low）**：trace `/memreserve/` 是在 `SET_BOOT` 之后才补进 DTB 的，DTB 因此会变长。为此 boot window 末端和自动放置的 initrd 起点都预留 `RD08_DTB_TRACE_SLACK`（64 B）。补丁失败、或补丁后会压到 initrd 或超出 window 时打印 WARN，不再静默。
+5. **Set/Way 陷入可诊断（Medium）**：如果 EL2 设置了 `HCR_EL2.TSW`，`DC CISW` 会陷入，而 MMU 关闭后没有异常向量，结果是静默挂死。现做两处改动：trampoline 在 Set/Way 清理之前写入新阶段 `RD08_STAGE_TRAMP_CACHE_CLEAN`（6），`ramoops-dump` 给出对应名称和提示；`WDT_CANARY` 在屏蔽 IRQ 之后、武装 WDT 之前先跑一遍同样的 Set/Way 遍历，KERN_EMERG 日志会指明「日志停在这里 = set/way 陷入」。
+6. **dead-man 不会再被 sync 卡住（Medium，修订 §9.6）**：改为 `sync & sleep 5; echo b > /proc/sysrq-trigger; sleep 2; reboot -f -n`。前台 `sync` 遇到 UBIFS/flash 卡顿会一直停在 D 状态；BusyBox 的 `reboot -f` 也会先 `sync()`，只有加 `-n` 才跳过。sysrq-b 直接复位，不经过 `device_shutdown()`。
+7. **杂项**：删除 preinit 里没有任何地方读取的 `/tmp/.rd08_etc_overlay_ok`；修复 `REVIEW2_FOLLOWUP_EVIDENCE.md` 中指向已删除文档的链接。
+
+未改：`READ_DIAG` 只允许 root 调用，且已限定在 RAM 范围，保持现状。review 里说 trampoline 注释「CPU1-3」有误，这一条是我判断错了：IPQ5322 是 4 核，注释正确。
+
+仍需实机验证：固定页在原厂重启后能否保留，由新的 `wdt-canary` + `wdt-canary-result` 的 `fixed=yes/no` 直接测得。Set/Way 探测是否通过，看 canary 日志能否走到武装 WDT。

@@ -17,6 +17,9 @@
 
 #define ARM64_IMAGE_MAGIC 0x644d5241U /* "ARM\x64" LE */
 #define ALIGN_UP(x, a)    (((x) + ((a) - 1ULL)) & ~((a) - 1ULL))
+/* Growth of the stage-2 DTB when the owned trace page is added to /memreserve/
+ * after SET_BOOT: one 16-byte (addr, size) pair, rounded up for section padding. */
+#define RD08_DTB_TRACE_SLACK 64ULL
 
 struct arm64_image_header {
 	uint32_t code0;
@@ -196,6 +199,10 @@ static const struct req_reserved g_required_reserved[] = {
 	{ "qcn9224_pcie1",  0x51e00000ULL, 0x03200000ULL, 1 }, /* 50 MiB active QCN9224 on pcie1 */
 	{ "rsvd_vendor",    0x56200000ULL, 0x00100000ULL, 1 },
 	{ "ramoops",        0x7e000000ULL, 0x00100000ULL, 1 },
+	/* Fixed low flight recorder: the module records the final EXEC stages and
+	 * the WDT canary stamp here (the copy most likely to survive a stock
+	 * reboot), so 6.18 must keep it no-map just like the owned page. */
+	{ "flight_recorder", 0x57f00000ULL, 0x00001000ULL, 1 },
 };
 
 static size_t merge_spans(uint64_t *rs, uint64_t *rsz, size_t nr, uint64_t *ms, uint64_t *me)
@@ -667,7 +674,9 @@ int main(int argc, char **argv)
 			fprintf(stderr, "ERROR: invalid or corrupt DTB '%s'\n", dtb_path);
 			return 1;
 		}
-		initrd_pa = ALIGN_UP(dtb_pa + tmp_len, 0x10000ULL);
+		/* +RD08_DTB_TRACE_SLACK: the trace /memreserve/ entry added after
+		 * SET_BOOT grows the DTB; keep the auto-placed initrd clear of it. */
+		initrd_pa = ALIGN_UP(dtb_pa + tmp_len + RD08_DTB_TRACE_SLACK, 0x10000ULL);
 		free(tmp_dtb);
 	}
 	/* The module refuses a misaligned segment (8-byte copies run with the MMU off) */
@@ -747,7 +756,9 @@ int main(int argc, char **argv)
 	syms.iounmap = lookup_kallsyms(kallsyms_path, "iounmap");
 
 	window_start = kernel_load_pa;
-	window_end = dtb_pa + patched_dtb_len;
+	/* Slack for the trace /memreserve/ entry (patched in after SET_BOOT,
+	 * once the module has picked the owned page). */
+	window_end = dtb_pa + patched_dtb_len + RD08_DTB_TRACE_SLACK;
 	if (initrd_buf && initrd_pa + initrd_len > window_end)
 		window_end = initrd_pa + initrd_len;
 	if (kernel_load_pa + kernel_mem_sz > window_end)
@@ -842,14 +853,21 @@ int main(int argc, char **argv)
 			                        initrd_buf ? (initrd_pa + initrd_len) : 0ULL,
 			                        kst.trace_pa, RD08_TRACE_SIZE,
 			                        &dtb_with_trace, &dtb_with_trace_len) == 0) {
-				if (!initrd_buf || dtb_pa + dtb_with_trace_len <= initrd_pa) {
+				if ((!initrd_buf || dtb_pa + dtb_with_trace_len <= initrd_pa) &&
+				    dtb_pa + dtb_with_trace_len <= window_end) {
 					free(patched_dtb);
 					patched_dtb = dtb_with_trace;
 					patched_dtb_len = dtb_with_trace_len;
 				} else {
 					free(dtb_with_trace);
-					fprintf(stderr, "WARN: patched DTB with /memreserve/ would overlap initrd; keeping original DTB\n");
+					fprintf(stderr, "WARN: DTB with the trace /memreserve/ (%zu bytes) would overlap initrd or leave the boot window; "
+					        "keeping the DTB without it (6.18 may reuse owned trace page 0x%llx; the fixed page 0x57f00000 is still no-map)\n",
+					        dtb_with_trace_len, (unsigned long long)kst.trace_pa);
 				}
+			} else {
+				fprintf(stderr, "WARN: could not add trace /memreserve/ to the DTB; keeping the DTB without it "
+				        "(6.18 may reuse owned trace page 0x%llx; the fixed page 0x57f00000 is still no-map)\n",
+				        (unsigned long long)kst.trace_pa);
 			}
 			if (trace_pa_file) {
 				char buf[64];
