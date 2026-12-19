@@ -23,9 +23,19 @@ set_led_white_ready() {
 	done
 }
 
+# Local service readiness check: confirms br-lan has an IPv4 address and
+# dropbear is running (does not by itself prove external link/Wi-Fi).
 net_and_ssh_ready() {
 	ip -4 addr show dev br-lan 2>/dev/null | grep -q 'inet ' && \
 		pidof dropbear >/dev/null 2>&1
+}
+
+# Verify the isolated persistent /etc overlay actually succeeded (not merely
+# that /mnt/other_vol is mounted -- low-space or overlay-mount failures leave
+# /mnt/other_vol mounted while silently falling back to ephemeral RAM /etc).
+etc_overlay_ready() {
+	mountpoint -q /mnt/other_vol 2>/dev/null || return 1
+	awk '$2 == "/etc" && $3 == "overlay" && $4 ~ /upperdir=\/mnt\/other_vol\/openwrt\/upper\/etc(,|$)/ { found=1 } END { exit !found }' /proc/mounts 2>/dev/null
 }
 
 write_diag_snapshot() {
@@ -68,19 +78,21 @@ start() {
 		sleep 5
 		write_diag_snapshot "boot-early"
 
-		# If the isolated persistent volume did not mount, this kexec boot has
-		# failed its core invariant: /etc is ephemeral and the trial latch (on
-		# that volume) cannot be cleared. Roll back to stock now; stock then
-		# sees the still-present kexec_trial and disables auto-boot.
+		# If the isolated persistent /etc overlay did not mount (whether UBIFS
+		# failed, free space was <4 MiB, or overlayfs mount failed), this kexec
+		# boot has failed its core invariant: /etc is ephemeral and seeded auth/
+		# network configs were not loaded. Roll back to stock WITHOUT clearing
+		# kexec_trial.
 		if grep -q 'rd08_isolated=1' /proc/cmdline 2>/dev/null && \
-		   ! mountpoint -q /mnt/other_vol 2>/dev/null; then
+		   ! etc_overlay_ready; then
+			write_diag_snapshot "etc-overlay-not-mounted"
 			{
-				echo "=== RD08 6.18 Diag (other_vol-not-mounted) ==="
+				echo "=== RD08 6.18 Diag (etc-overlay-not-mounted) ==="
 				uname -a 2>/dev/null || true
 				mount 2>/dev/null || true
 				dmesg 2>/dev/null | tail -n 120 || true
 			} > /tmp/rd08-618-nomount.log 2>/dev/null || true
-			logger -t rd08-healthcheck "/mnt/other_vol not mounted after kexec; rolling back to stock MiWiFi"
+			logger -t rd08-healthcheck "isolated /etc overlay not active after kexec; rolling back to stock MiWiFi"
 			sync
 			exec reboot
 		fi
@@ -106,18 +118,18 @@ start() {
 
 		# Hold stability window before declaring kexec trial successful
 		sleep 25
-		if net_and_ssh_ready; then
+		if net_and_ssh_ready && { ! grep -q 'rd08_isolated=1' /proc/cmdline 2>/dev/null || etc_overlay_ready; }; then
 			set_led_white_ready
 			write_diag_snapshot "healthy"
 			if [ -f "$TRIAL_FLAG" ]; then
 				rm -f "$TRIAL_FLAG"
 				sync
-				logger -t rd08-healthcheck "OpenWrt 6.18 healthy; cleared kexec_trial latch"
+				logger -t rd08-healthcheck "OpenWrt 6.18 local services + /etc overlay healthy; cleared kexec_trial latch"
 			fi
 		else
 			write_diag_snapshot "unstable-after-25s"
 			if [ -f "$TRIAL_FLAG" ]; then
-				logger -t rd08-healthcheck "Became unstable during 25s hold; auto-rolling back to stock MiWiFi"
+				logger -t rd08-healthcheck "Became unstable (or /etc overlay lost) during 25s hold; auto-rolling back to stock MiWiFi"
 				sync
 				exec reboot
 			fi

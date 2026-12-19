@@ -56,7 +56,7 @@ static const char *stage_hint(const struct rd08_kexec_trace *tr)
 	case RD08_STAGE_TRAMP_COPIED:
 		return "Copy loop finished, stopped before final trace flush.";
 	case RD08_STAGE_WDT_CANARY:
-		return "WDT canary page survived: the bite reset the board back into stock and low RAM was preserved.";
+		return "Owned canary page survived warm reset after IRQs masked + WDT armed (cold power-cycle excluded; stock 5.4 exposes no hardware reset-reason register).";
 	case RD08_STAGE_TRAMP_JUMPING:
 		if (tr->kernel_magic == 0x644d5241U && tr->dtb_magic == 0xedfe0dd0U)
 			return "Trampoline verified Image ('ARMd') + DTB (0xd00dfeed) and entered Linux 6.18; check ramoops or preinit/diag logs.";

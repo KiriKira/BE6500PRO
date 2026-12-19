@@ -122,6 +122,7 @@ struct rd08_kexec_status {
 	uint32_t wdt_armed;
 	uint64_t tramp_pa;
 	uint64_t idmap_pgd_pa;
+	uint64_t trace_pa;
 };
 
 /*
@@ -129,11 +130,14 @@ struct rd08_kexec_status {
  * question the rollback design rests on: when the stock kernel is wedged with
  * IRQs masked and nobody pets the KPSS WDT, does the bite reset the board back
  * into stock firmware -- or does it land in Qualcomm download/crashdump mode?
- * The module stamps the low flight-recorder page (stage RD08_STAGE_WDT_CANARY,
- * canary_ts = stamp), masks IRQs, arms the WDT exactly the way EXEC does
- * (BARK = bite - 1 s, BITE = bite_sec) and spins. It returns only if NO bite
- * arrived within bite_sec + RD08_WDT_CANARY_GRACE_SEC: it then restores the
- * WDT registers and the borrowed RAM bytes and fails with -ETIMEDOUT.
+ * Callers pre-allocate an owned 4 KiB trace page via RD08_KEXEC_IOC_ALLOC_TRACE
+ * and persist its PA to disk before invoking this ioctl (the module never writes
+ * unowned fixed-address stock RAM). Inside the ioctl, the module masks IRQs,
+ * arms the KPSS WDT (BARK = bite - 1 s, BITE = bite_sec), and ONLY AFTER arming
+ * succeeds stamps the owned trace page (stage RD08_STAGE_WDT_CANARY, canary_ts =
+ * stamp), flushes it to DRAM, and spins. It returns only if NO bite arrived
+ * within bite_sec + RD08_WDT_CANARY_GRACE_SEC: it then restores the WDT
+ * registers, clears its owned trace page, and fails with -ETIMEDOUT.
  * Secondary CPUs must be offline (otherwise procd keeps petting from them).
  */
 #define RD08_WDT_CANARY_MAGIC     0x57444343U /* "CCDW" LE */
@@ -169,5 +173,6 @@ struct rd08_kexec_read_diag {
 #define RD08_KEXEC_IOC_EXEC        RD08_IOC(RD08_IOC_NONE,  RD08_KEXEC_MAGIC, 0x06, 0)
 #define RD08_KEXEC_IOC_READ_DIAG   RD08_IOC(RD08_IOC_WRITE, RD08_KEXEC_MAGIC, 0x07, sizeof(struct rd08_kexec_read_diag))
 #define RD08_KEXEC_IOC_WDT_CANARY  RD08_IOC(RD08_IOC_WRITE, RD08_KEXEC_MAGIC, 0x08, sizeof(struct rd08_kexec_wdt_canary))
+#define RD08_KEXEC_IOC_ALLOC_TRACE RD08_IOC(RD08_IOC_READ,  RD08_KEXEC_MAGIC, 0x09, sizeof(uint64_t))
 
 #endif /* RD08_KEXEC_UAPI_H */

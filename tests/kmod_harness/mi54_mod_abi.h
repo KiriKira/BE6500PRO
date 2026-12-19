@@ -82,6 +82,7 @@ void free_pages(unsigned long addr, unsigned int order);
 int misc_register(struct mi54_miscdevice *misc);
 void misc_deregister(struct mi54_miscdevice *misc);
 unsigned long kallsyms_lookup_name(const char *name);
+extern volatile unsigned long __cpu_online_mask;
 unsigned long harness_copy_from_user(void *to, const void *from, unsigned long n);
 uint64_t harness_va_to_pa(const void *va);
 

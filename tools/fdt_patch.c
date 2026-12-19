@@ -205,8 +205,9 @@ static int is_chosen_name(const char *name)
  * firmware/TZ carveouts. Best-effort: on any structural oddity it returns
  * what it has gathered so far (never over-reports coverage).
  */
-int fdt_collect_reserved(const uint8_t *dtb, size_t len,
-                         uint64_t *starts, uint64_t *sizes, size_t max, size_t *out_n)
+int fdt_collect_reserved_ex(const uint8_t *dtb, size_t len,
+                            uint64_t *starts, uint64_t *sizes, uint32_t *flags,
+                            size_t max, size_t *out_n)
 {
 	struct fdt_header hdr;
 	size_t n = 0, pos, end;
@@ -215,6 +216,8 @@ int fdt_collect_reserved(const uint8_t *dtb, size_t len,
 	uint32_t rm_addr_cells = 2, rm_size_cells = 2; /* reserved-memory defaults */
 	size_t child_first = 0;     /* first starts[] slot used by the current child */
 	int child_disabled = 0;     /* current child has status != "okay"/"ok" */
+	uint32_t child_flags = 0;   /* FDT_RSV_* attributes collected on current child */
+	int overflow = 0;
 	int rc;
 
 	if (out_n)
@@ -236,11 +239,15 @@ int fdt_collect_reserved(const uint8_t *dtb, size_t len,
 		if (n < max) {
 			starts[n] = a;
 			sizes[n] = s;
+			if (flags)
+				flags[n] = FDT_RSV_MEMRESERVE;
 			n++;
+		} else {
+			overflow = 1;
 		}
 	}
 
-	/* 2) Walk the structure block, capturing reg of /reserved-memory children. */
+	/* 2) Walk the structure block, capturing reg & attrs of /reserved-memory children. */
 	pos = hdr.off_dt_struct;
 	end = hdr.off_dt_struct + hdr.size_dt_struct;
 	while (pos + 4 <= end) {
@@ -259,16 +266,26 @@ int fdt_collect_reserved(const uint8_t *dtb, size_t len,
 			if (in_rsvmem_at >= 0 && depth == in_rsvmem_at + 1) {
 				child_first = n;
 				child_disabled = 0;
+				child_flags = 0;
 			}
 			pos += ALIGN4(nlen + 1);
 		} else if (tok == FDT_END_NODE) {
 			/*
 			 * Like the kernel's fdt_scan_reserved_mem(), a child whose status
 			 * is not "okay"/"ok" reserves nothing: drop what it contributed.
+			 * Otherwise apply the collected no-map/reusable flags to all reg
+			 * tuples emitted by this child (property order is arbitrary in FDT).
 			 */
-			if (in_rsvmem_at >= 0 && depth == in_rsvmem_at + 1 && child_disabled) {
-				n = child_first;
+			if (in_rsvmem_at >= 0 && depth == in_rsvmem_at + 1) {
+				if (child_disabled) {
+					n = child_first;
+				} else if (flags) {
+					size_t k;
+					for (k = child_first; k < n; k++)
+						flags[k] = child_flags;
+				}
 				child_disabled = 0;
+				child_flags = 0;
 			}
 			if (in_rsvmem_at >= 0 && depth == in_rsvmem_at)
 				in_rsvmem_at = -1;
@@ -299,11 +316,16 @@ int fdt_collect_reserved(const uint8_t *dtb, size_t len,
 					rm_size_cells = be32_load(pdata);
 			}
 
-			if (in_rsvmem_at >= 0 && depth == in_rsvmem_at + 1 &&
-			    strcmp(pname, "status") == 0 &&
-			    !((plen == 5 && memcmp(pdata, "okay", 5) == 0) ||
-			      (plen == 3 && memcmp(pdata, "ok", 3) == 0)))
-				child_disabled = 1;
+			if (in_rsvmem_at >= 0 && depth == in_rsvmem_at + 1) {
+				if (strcmp(pname, "status") == 0 &&
+				    !((plen == 5 && memcmp(pdata, "okay", 5) == 0) ||
+				      (plen == 3 && memcmp(pdata, "ok", 3) == 0)))
+					child_disabled = 1;
+				else if (strcmp(pname, "no-map") == 0)
+					child_flags |= FDT_RSV_NO_MAP;
+				else if (strcmp(pname, "reusable") == 0)
+					child_flags |= FDT_RSV_REUSABLE;
+			}
 
 			/* reg on a direct child of reserved-memory = a reserved region. */
 			if (in_rsvmem_at >= 0 && depth == in_rsvmem_at + 1 &&
@@ -325,7 +347,11 @@ int fdt_collect_reserved(const uint8_t *dtb, size_t len,
 					if (n < max) {
 						starts[n] = a;
 						sizes[n] = s;
+						if (flags)
+							flags[n] = 0;
 						n++;
+					} else {
+						overflow = 1;
 					}
 				}
 			}
@@ -341,13 +367,20 @@ int fdt_collect_reserved(const uint8_t *dtb, size_t len,
 
 	if (out_n)
 		*out_n = n;
-	return 0;
+	return overflow ? -ENOSPC : 0;
 }
 
-int fdt_patch_chosen(const uint8_t *in_dtb, size_t in_len,
-                     const char *bootargs,
-                     uint64_t initrd_start, uint64_t initrd_end,
-                     uint8_t **out_dtb, size_t *out_len)
+int fdt_collect_reserved(const uint8_t *dtb, size_t len,
+                         uint64_t *starts, uint64_t *sizes, size_t max, size_t *out_n)
+{
+	return fdt_collect_reserved_ex(dtb, len, starts, sizes, NULL, max, out_n);
+}
+
+int fdt_patch_chosen_ex(const uint8_t *in_dtb, size_t in_len,
+                        const char *bootargs,
+                        uint64_t initrd_start, uint64_t initrd_end,
+                        uint64_t extra_rsv_addr, uint64_t extra_rsv_size,
+                        uint8_t **out_dtb, size_t *out_len)
 {
 	struct fdt_header hdr;
 	struct dyn_buf st = {0}, strs = {0}, rsv = {0}, out = {0};
@@ -375,18 +408,25 @@ int fdt_patch_chosen(const uint8_t *in_dtb, size_t in_len,
 			goto fail;
 	}
 
-	/* Copy mem_rsvmap entries up to (0, 0) terminator */
+	/* Copy existing mem_rsvmap entries (excluding terminator), optionally append extra, then (0, 0). */
 	rsv_pos = hdr.off_mem_rsvmap;
 	while (rsv_pos + 16 <= hdr.totalsize) {
 		uint64_t addr = be64_load(in_dtb + rsv_pos);
 		uint64_t size = be64_load(in_dtb + rsv_pos + 8);
-		if (db_append(&rsv, in_dtb + rsv_pos, 16) != 0)
-			goto fail;
 		rsv_pos += 16;
 		if (addr == 0 && size == 0)
 			break;
+		if (db_append(&rsv, in_dtb + rsv_pos - 16, 16) != 0)
+			goto fail;
 	}
-	if (rsv.len == 0 && db_append_zeros(&rsv, 16) != 0)
+	if (extra_rsv_size > 0) {
+		uint8_t pair[16];
+		be64_store(pair, extra_rsv_addr);
+		be64_store(pair + 8, extra_rsv_size);
+		if (db_append(&rsv, pair, sizeof(pair)) != 0)
+			goto fail;
+	}
+	if (db_append_zeros(&rsv, 16) != 0)
 		goto fail;
 
 	pos = hdr.off_dt_struct;
@@ -518,6 +558,14 @@ fail:
 	free(rsv.data);
 	free(out.data);
 	return rc;
+}
+
+int fdt_patch_chosen(const uint8_t *in_dtb, size_t in_len,
+                     const char *bootargs,
+                     uint64_t initrd_start, uint64_t initrd_end,
+                     uint8_t **out_dtb, size_t *out_len)
+{
+	return fdt_patch_chosen_ex(in_dtb, in_len, bootargs, initrd_start, initrd_end, 0, 0, out_dtb, out_len);
 }
 
 int fdt_get_chosen_prop(const uint8_t *dtb, size_t len,

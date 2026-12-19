@@ -89,6 +89,16 @@ def check_host_key_logic(mod):
         ns = mod.build_parser().parse_args(["--known-hosts", str(kh), "preflight"])
         opts = mod.system_ssh_hostkey_opts(ns)
         assert "StrictHostKeyChecking=accept-new" in opts and "StrictHostKeyChecking=no" not in opts, opts
+        # GPT #5: --use-system-ssh must refuse unsupported --host-key and --accept-new-host-key
+        for bad_args in (
+            ["--use-system-ssh", "--known-hosts", str(kh), "--host-key", fp, "preflight"],
+            ["--use-system-ssh", "--known-hosts", str(kh), "--accept-new-host-key", "preflight"],
+        ):
+            try:
+                mod.system_ssh_hostkey_opts(mod.build_parser().parse_args(bad_args))
+                raise AssertionError(f"Expected SystemExit for {bad_args}")
+            except SystemExit:
+                pass
 
 
 class _FakeTime:
@@ -108,10 +118,10 @@ class _FakeTime:
 def check_boot_once_logic(mod, parser):
     ns = parser.parse_args(["--password", "x", "boot-once", "--timeout", "120"])
 
-    def run(script):
+    def run(script, verify_rc=0, fail_grep_once=False):
         """script: list of boot_id answers (str / None / exception) after the initial one."""
         seq = iter(script)
-        state = {"bid": None, "calls": [], "verify": 0, "dump": 0}
+        state = {"bid": None, "calls": [], "verify": 0, "dump": 0, "grep_failed": False}
 
         def fake_run_remote(args, cmd, stdin_bytes=None, timeout=120.0):
             state["calls"].append(cmd)
@@ -125,24 +135,37 @@ def check_boot_once_logic(mod, parser):
                 state["exit"] = v[1] if len(v) > 1 else ""
                 return 0, v[0] + "\n", ""
             if "RD08_BOOT_ONCE_EXIT" in cmd and "grep" in cmd:
+                if fail_grep_once and not state["grep_failed"]:
+                    state["grep_failed"] = True
+                    raise ConnectionResetError("quiesce dropped br-lan")
                 return 0, state.get("exit", ""), ""
             if cmd == "uname -r":
-                return 0, ("6.18.1\n" if state["bid"] == "NEW618" else "5.4.213\n"), ""
+                if state["bid"] == "NEW618":
+                    return 0, "6.18.1\n", ""
+                if state["bid"] == "NEW612":
+                    return 0, "6.12.0\n", ""
+                return 0, "5.4.213\n", ""
             return 0, "", ""
 
         saved = (mod.run_remote, mod.time, mod.cmd_verify_618, mod.cmd_dump_log)
         mod.run_remote, mod.time = fake_run_remote, _FakeTime()
-        mod.cmd_verify_618 = lambda a: state.__setitem__("verify", state["verify"] + 1) or 0
+        mod.cmd_verify_618 = lambda a: state.__setitem__("verify", state["verify"] + 1) or verify_rc
         mod.cmd_dump_log = lambda a: state.__setitem__("dump", state["dump"] + 1) or 0
         try:
             return mod.cmd_boot_once(ns), state
         finally:
             mod.run_remote, mod.time, mod.cmd_verify_618, mod.cmd_dump_log = saved
 
-    # stock still answering with the SAME boot_id (quiescing) must not read as rollback
-    rc, st = run([("OLD",), ("OLD",), None, ("NEW618",)])
+    # stock still answering with the SAME boot_id (quiescing) must not read as rollback;
+    # transient connection drop during grep must NOT crash boot-once (New-2).
+    rc, st = run([("OLD",), ("OLD",), None, ("NEW618",)], fail_grep_once=True)
     assert rc == 0 and st["verify"] == 1 and st["dump"] == 0, st["calls"]
     assert any('RD08_BOOT_ONCE_EXIT=$?' in c for c in st["calls"]), st["calls"]
+    # GPT #6: verify-618 failure must propagate non-zero; non-6.18 6.x must not pass.
+    rc, st = run([("OLD",), None, ("NEW618",)], verify_rc=1)
+    assert rc == 1 and st["verify"] == 1, st["calls"]
+    rc, st = run([("OLD",), None, ("NEW612",)])
+    assert rc == 1 and st["verify"] == 0, st["calls"]
     rc, st = run([("OLD",), None, ("RB54",)])
     assert rc == 1 and st["dump"] == 1, st["calls"]
     rc, st = run([("OLD",), ("OLD", "RD08_BOOT_ONCE_EXIT=1\nERROR: preflight")])

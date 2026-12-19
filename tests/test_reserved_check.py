@@ -18,21 +18,20 @@ FDT_END_NODE = 2
 FDT_PROP = 3
 FDT_END = 9
 
-# (name, start, size) reserved-memory children. The merged mlo/qcn9224 node
-# covers the three stock carveouts 0x4db00000..0x55000000 in one region, exactly
-# as openwrt/dts/ipq5322-xiaomi-be6500-pro.dts declares it.
+# (name, start, size) active stock no-map reserved-memory children, matching
+# openwrt/dts/ipq5322-xiaomi-be6500-pro.dts + SoC dtsi (qcn9224_pcie0 is
+# status="disabled" in stock FDT and dma_pool1@1 has no fixed reg).
 FULL_RESERVED = [
     ("tzapp@49b00000", 0x49B00000, 0x00600000),
     ("bootloader@4a100000", 0x4A100000, 0x00400000),
     ("sbl@4a500000", 0x4A500000, 0x00100000),
     ("tz@4a600000", 0x4A600000, 0x00200000),
     ("smem@4a800000", 0x4A800000, 0x00100000),
-    ("q6@4a900000", 0x4A900000, 0x03000000),
-    ("mlo_qcn9224@4db00000", 0x4DB00000, 0x07500000),
+    ("wcss@4a900000", 0x4A900000, 0x03000000),
+    ("mlo_global_mem_0@4db00000", 0x4DB00000, 0x01100000),
+    ("qcn9224_pcie1@51e00000", 0x51E00000, 0x03200000),
     ("rsvd_vendor@56200000", 0x56200000, 0x00100000),
-    ("kexec_trace_low@57f00000", 0x57F00000, 0x00001000),
     ("ramoops@7e000000", 0x7E000000, 0x00100000),
-    ("dma_pool1@7f700000", 0x7F700000, 0x00900000),
 ]
 
 
@@ -85,9 +84,13 @@ def build_dtb(reserved):
     for entry in reserved:
         name, start, size = entry[:3]
         status = entry[3] if len(entry) > 3 else None
+        opts = entry[4] if len(entry) > 4 else {"no-map": True}
         st += _begin(name)
         st += _prop(strs, "reg", _reg(start, size))
-        st += _prop(strs, "no-map", b"")
+        if opts.get("no-map", True):
+            st += _prop(strs, "no-map", b"")
+        if opts.get("reusable", False):
+            st += _prop(strs, "reusable", b"")
         if status is not None:
             st += _prop(strs, "status", status.encode() + b"\x00")
         st += struct.pack(">I", FDT_END_NODE)
@@ -149,30 +152,51 @@ def main():
         sys.exit(2)
     loader = sys.argv[1]
 
-    # Conforming DTB: every required stock region reserved -> accepted.
+    # Conforming DTB: every required active stock no-map region reserved -> accepted.
     run_check(loader, build_dtb(FULL_RESERVED), expect_ok=True)
 
-    # Drop dma_pool1 -> one region unprotected -> rejected.
-    run_check(loader, build_dtb([r for r in FULL_RESERVED if r[0] != "dma_pool1@7f700000"]),
-              expect_ok=False)
-
-    # Drop the merged mlo/qcn9224 node -> three stock carveouts unprotected -> rejected.
-    r = run_check(loader, build_dtb([x for x in FULL_RESERVED if x[0] != "mlo_qcn9224@4db00000"]),
+    # Drop qcn9224_pcie1 -> one active region unprotected -> rejected.
+    r = run_check(loader, build_dtb([x for x in FULL_RESERVED if x[0] != "qcn9224_pcie1@51e00000"]),
                   expect_ok=False)
-    for needle in ("mlo_global", "qcn9224_pcie0", "qcn9224_pcie1"):
-        if needle not in r.stderr:
-            print("FAIL: expected '%s' flagged unprotected\nSTDERR:%s" % (needle, r.stderr))
-            sys.exit(1)
+    if "qcn9224_pcie1" not in r.stderr:
+        print("FAIL: expected 'qcn9224_pcie1' flagged unprotected\nSTDERR:%s" % r.stderr)
+        sys.exit(1)
 
-    # q6 tiled by two ADJACENT nodes (as a SoC dtsi may split q6_region/etr):
-    # merged span covers the stock q6/wcss carveout -> accepted.
-    split = [x for x in FULL_RESERVED if x[0] != "q6@4a900000"]
+    # Drop mlo_global_mem_0 -> rejected.
+    r = run_check(loader, build_dtb([x for x in FULL_RESERVED if x[0] != "mlo_global_mem_0@4db00000"]),
+                  expect_ok=False)
+    if "mlo_global" not in r.stderr:
+        print("FAIL: expected 'mlo_global' flagged unprotected\nSTDERR:%s" % r.stderr)
+        sys.exit(1)
+
+    # GPT #7: node WITHOUT `no-map` must be rejected for required no-map regions.
+    no_nomap = [
+        x if x[0] != "tz@4a600000" else (x[0], x[1], x[2], None, {"no-map": False})
+        for x in FULL_RESERVED
+    ]
+    r = run_check(loader, build_dtb(no_nomap), expect_ok=False)
+    if "WITHOUT `no-map`" not in r.stderr or "'tz'" not in r.stderr:
+        print("FAIL: expected missing no-map rejected for tz\nSTDERR:%s" % r.stderr)
+        sys.exit(1)
+
+    # GPT #7: node marked `reusable` (CMA) must be rejected even if `no-map` were also present.
+    reusable = [
+        x if x[0] != "qcn9224_pcie1@51e00000" else (x[0], x[1], x[2], None, {"no-map": True, "reusable": True})
+        for x in FULL_RESERVED
+    ]
+    r = run_check(loader, build_dtb(reusable), expect_ok=False)
+    if "qcn9224_pcie1" not in r.stderr:
+        print("FAIL: expected reusable qcn9224_pcie1 rejected\nSTDERR:%s" % r.stderr)
+        sys.exit(1)
+
+    # q6 tiled by two ADJACENT no-map nodes: merged span covers stock q6/wcss -> accepted.
+    split = [x for x in FULL_RESERVED if x[0] != "wcss@4a900000"]
     split += [("q6_region@4a900000", 0x4A900000, 0x02000000),
               ("q6_etr@4c900000", 0x4C900000, 0x01000000)]
     run_check(loader, build_dtb(split), expect_ok=True)
 
     # Same split but with a 1 MiB hole -> q6/wcss unprotected -> rejected.
-    holed = [x for x in FULL_RESERVED if x[0] != "q6@4a900000"]
+    holed = [x for x in FULL_RESERVED if x[0] != "wcss@4a900000"]
     holed += [("q6_region@4a900000", 0x4A900000, 0x02000000),
               ("q6_etr@4ca00000", 0x4CA00000, 0x00F00000)]
     r = run_check(loader, build_dtb(holed), expect_ok=False)
@@ -181,14 +205,14 @@ def main():
         sys.exit(1)
 
     # A status="disabled" node reserves nothing (kernel skips it) -> rejected.
-    dis = [x if x[0] != "dma_pool1@7f700000" else x + ("disabled",) for x in FULL_RESERVED]
+    dis = [x if x[0] != "rsvd_vendor@56200000" else x + ("disabled",) for x in FULL_RESERVED]
     r = run_check(loader, build_dtb(dis), expect_ok=False)
-    if "dma_pool1" not in r.stderr:
-        print("FAIL: expected disabled 'dma_pool1' flagged unprotected\nSTDERR:%s" % r.stderr)
+    if "rsvd_vendor" not in r.stderr:
+        print("FAIL: expected disabled 'rsvd_vendor' flagged unprotected\nSTDERR:%s" % r.stderr)
         sys.exit(1)
 
     # Explicit status="okay" still counts -> accepted.
-    ok = [x if x[0] != "dma_pool1@7f700000" else x + ("okay",) for x in FULL_RESERVED]
+    ok = [x if x[0] != "rsvd_vendor@56200000" else x + ("okay",) for x in FULL_RESERVED]
     run_check(loader, build_dtb(ok), expect_ok=True)
 
     print("test_reserved_check: ALL PASSED")

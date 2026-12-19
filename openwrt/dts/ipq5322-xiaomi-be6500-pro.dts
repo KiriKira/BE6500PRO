@@ -33,38 +33,28 @@
 
 	reserved-memory {
 		/*
-		 * Stock (Linux 5.4) marks these firmware/TZ-owned ranges no-map, but
-		 * mainline 6.18 only reserves up to q6_region (0x4d900000). The stock
-		 * MLO pool and the two QCN9224 PCIe carveouts (0x4db00000-0x55000000)
-		 * and dma_pool1 (0x7f700000+) stay plain RAM in 6.18. Because the TEE
-		 * survives kexec and may still protect / DMA into them, 6.18 must NOT
-		 * hand them to the page allocator. Replicated here as no-map.
-		 * (Everything below 0x4d900000 -- tzapp/bootloader/sbl/tz/smem/q6 --
-		 * is already reserved by the mainline SoC dtsi + the q6 bring-up dtsi.)
+		 * Active stock (Linux 5.4) fixed no-map carveouts verified from
+		 * /sys/firmware/fdt (docs/REVIEW2_FOLLOWUP_EVIDENCE.md §1).
+		 * Everything below 0x4d900000 (tzapp/bootloader/sbl/tz/smem/wcss) is
+		 * already reserved no-map by ipq5332.dtsi + ipq5332-common.dtsi.
+		 * qcn9224_pcie0@4ec00000 is status="disabled" in stock FDT, and
+		 * dma_pool1@1 has only a dynamic size (no fixed reg), so neither is
+		 * hard-reserved here. Stage-1's flight-recorder page is dynamically
+		 * owned by rd08_kexec.ko and injected into /memreserve/ at load time.
 		 */
-		rsvd_mlo_qcn9224@4db00000 {
-			reg = <0x0 0x4db00000 0x0 0x07500000>;
+		mlo_global_mem_0@4db00000 {
+			reg = <0x0 0x4db00000 0x0 0x01100000>;
 			no-map;
 		};
 
-		rsvd_dma_pool1@7f700000 {
-			reg = <0x0 0x7f700000 0x0 0x00900000>;
+		qcn9224_pcie1@51e00000 {
+			reg = <0x0 0x51e00000 0x0 0x03200000>;
 			no-map;
 		};
 
-		/* Match RD08 vendor reserved memory gap around 0x56200000 */
+		/* Match RD08 vendor reserved memory gap around 0x56200000 (rsvd1 + rsvd2) */
 		rsvd_vendor@56200000 {
 			reg = <0x0 0x56200000 0x0 0x00100000>;
-			no-map;
-		};
-
-		/*
-		 * Low-RAM kexec Flight Recorder (RD8T) page. Sits just below the new
-		 * kernel load address; reserved so a 6.18 that boots and later crashes
-		 * cannot overwrite the trace before dump-log reads it back.
-		 */
-		kexec_trace_low@57f00000 {
-			reg = <0x0 0x57f00000 0x0 0x00001000>;
 			no-map;
 		};
 
@@ -79,7 +69,7 @@
 			no-map;
 		};
 
-		/* 4 KiB kexec Flight Recorder trace page (survives warm WDT reset) */
+		/* Legacy 4 KiB high-RAM diagnostic page (kept reserved for compatibility) */
 		kexec_trace@7e100000 {
 			reg = <0x0 0x7e100000 0x0 0x00001000>;
 			no-map;

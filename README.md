@@ -64,7 +64,7 @@ make test
 ## 构建 Linux 6.18 内核与 rootfs（二选一）
 
 * **方式 A（推荐）：GitHub Actions 云端编译（已对接 `KiriKira/BE6500PRO`）**  
-  推送到 `main` 后自动触发（也可手动触发）`.github/workflows/build-rd08-6.18.yml`，产出 Artifact `rd08-openwrt-6.18-bundle`（压缩包内含 `abi_test.ko`、`rd08_kexec.ko`、`rd08-kexec-load`、`ramoops-dump`、`kexec-safe-boot.sh`、`Image.gz`、`rd08.dtb` 与 `.config`）。
+  推送到 `main` 后自动触发（也可手动触发）`.github/workflows/build-rd08-6.18.yml`，产出 Artifact `rd08-openwrt-6.18-bundle`（压缩包内含 `abi_test.ko`、`rd08_kexec.ko`、`rd08-kexec-load`、`ramoops-dump`、`kexec-safe-boot.sh`、`seed-stock-config.sh`、`Image.gz`、`rd08.dtb` 与 `.config`）。
 * **方式 B：具备完整 OpenWrt 编译依赖的本地 Linux 主机**  
   安装 `build-essential flex bison gawk unzip rsync device-tree-compiler dwarves libelf-dev libssl-dev libncurses-dev zlib1g-dev zstd swig python3-pyelftools` 后运行 `./openwrt/scripts/build-local.sh`。
 
@@ -83,7 +83,7 @@ make test
 # 1. 下载最新 CI 构建产物到 build/bundle/
 ./host/rd08-bringup.py fetch
 
-# 2. 安全推送 7 个文件到路由器 /data/other/openwrt-boot/（零触碰引导区与原厂配置）
+# 2. 安全推送 8 个文件到路由器 /data/other/openwrt-boot/（零触碰引导区与原厂配置）
 ./host/rd08-bringup.py --password <ssh_pw> stage
 
 # 3. (可选，路由器本机执行) 从原厂配置隔离迁移 Wi-Fi/PPPoE/root 口令到 6.18 overlay (0600 仅存路由器本地)

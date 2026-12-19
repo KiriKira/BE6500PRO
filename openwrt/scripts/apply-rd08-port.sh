@@ -98,12 +98,30 @@ if [ -d "$IPQ_WIFI_DIR/src" ]; then
 		bd_name="bus=$bus,qmi-chip-id=$WIFI_CHIP_ID,qmi-board-id=$board_id"
 		dst="$IPQ_WIFI_DIR/src/board-xiaomi_be6500-pro.$radio"
 		drop="$PORT_DIR/wifi-board/board-xiaomi_be6500-pro.$radio"
+		drop_regdb="$PORT_DIR/wifi-board/regdb-xiaomi_be6500-pro.bin"
+		mi_be6500="$IPQ_WIFI_DIR/src/board-xiaomi_be6500.$radio"
 		gl="$IPQ_WIFI_DIR/src/board-glinet_gl-be6500.$radio"
 		if [ -f "$drop" ]; then
 			if python3 "$BD2" is-board2 "$drop"; then
 				cp -f "$drop" "$dst"
 			else
-				python3 "$BD2" build -o "$dst" --bdf "$drop" --name "$bd_name"
+				regdb_arg=()
+				tmp_regdb=""
+				if [ -f "$drop_regdb" ]; then
+					regdb_arg=(--regdb "$drop_regdb")
+				else
+					tmp_regdb="$(mktemp)"
+					if [ -f "$mi_be6500" ] && python3 "$BD2" extract-regdb "$mi_be6500" -o "$tmp_regdb" 2>/dev/null; then
+						regdb_arg=(--regdb "$tmp_regdb")
+					elif [ -f "$gl" ] && python3 "$BD2" extract-regdb "$gl" -o "$tmp_regdb" 2>/dev/null; then
+						regdb_arg=(--regdb "$tmp_regdb")
+					else
+						rm -f "$tmp_regdb"
+						tmp_regdb=""
+					fi
+				fi
+				python3 "$BD2" build -o "$dst" --bdf "$drop" "${regdb_arg[@]}" --name "$bd_name"
+				[ -n "$tmp_regdb" ] && rm -f "$tmp_regdb"
 				mkdir -p "$WRT_DIR/files/lib/firmware/$fw_dir"
 				cp -f "$drop" "$WRT_DIR/files/lib/firmware/$fw_dir/board.bin"
 			fi
@@ -111,7 +129,11 @@ if [ -d "$IPQ_WIFI_DIR/src" ]; then
 				echo "ERROR: [$radio] $dst has no board-2.bin entry '$bd_name'" >&2
 				exit 1
 			fi
-			echo "    [$radio] RD08 stock BDF -> board-2.bin entry '$bd_name' (+ raw board.bin fallback)"
+			regdb_note="no regdb IE"
+			if python3 "$BD2" lookup-regdb "$dst" "$bd_name" >/dev/null 2>&1; then
+				regdb_note="with BD_IE_REGDB"
+			fi
+			echo "    [$radio] RD08 stock BDF -> board-2.bin entry '$bd_name' ($regdb_note + raw board.bin fallback)"
 			# Cross-check the name format against the gl-be6500 container that
 			# already works on this SoC/tree; a different chip-id shows up here.
 			if [ -f "$gl" ] && python3 "$BD2" is-board2 "$gl"; then

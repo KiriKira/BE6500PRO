@@ -39,10 +39,11 @@ REQUIRED_BUNDLE_FILES = [
     "rd08-kexec-load",
     "ramoops-dump",
     "kexec-safe-boot.sh",
+    "seed-stock-config.sh",
     "Image.gz",
     "rd08.dtb",
 ]
-EXECUTABLE_BUNDLE_FILES = {"rd08-kexec-load", "ramoops-dump", "kexec-safe-boot.sh"}
+EXECUTABLE_BUNDLE_FILES = {"rd08-kexec-load", "ramoops-dump", "kexec-safe-boot.sh", "seed-stock-config.sh"}
 
 
 def sha256_file(path: pathlib.Path) -> str:
@@ -377,6 +378,18 @@ class PureSSHv2Client:
         from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 
         self.sock = socket.create_connection((self.host, self.port), timeout=self.timeout)
+        try:
+            self._connect_handshake()
+        except Exception:
+            self.close()
+            raise
+
+    def _connect_handshake(self) -> None:
+        from cryptography.hazmat.primitives import serialization
+        from cryptography.hazmat.primitives.asymmetric import x25519
+        from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+
+        assert self.sock is not None
         self.sock.settimeout(self.timeout)
 
         def rline() -> bytes:
@@ -613,9 +626,17 @@ def host_key_store(args: argparse.Namespace) -> HostKeyStore:
 
 def system_ssh_hostkey_opts(args: argparse.Namespace) -> List[str]:
     store = host_key_store(args)
+    if store.pins:
+        raise SystemExit(
+            "ERROR: --host-key pins are not supported with --use-system-ssh; "
+            "use the default pure-Python SSH client to pin host key fingerprints."
+        )
     if store.accept_new:
-        print("WARNING: --use-system-ssh with --accept-new-host-key: the host key is NOT verified", file=sys.stderr)
-        return ["-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null"]
+        raise SystemExit(
+            "ERROR: --accept-new-host-key is not supported with --use-system-ssh "
+            "(OpenSSH cannot safely append a second key for the same IP without disabling "
+            "verification); use the default pure-Python SSH client."
+        )
     kh = pathlib.Path(str(store.path) + ".openssh")
     kh.parent.mkdir(parents=True, exist_ok=True)
     # accept-new: trust on first use, refuse a CHANGED key (OpenSSH >= 7.6).
@@ -769,7 +790,7 @@ def cmd_stage(args: argparse.Namespace) -> int:
             if remote_hashes.get(name) != digest:
                 raise SystemExit(f"ERROR: sha256 mismatch on {name}: local={digest} remote={remote_hashes.get(name)}")
 
-        print("==> Staging complete and all 7 SHA256 checksums verified.")
+        print(f"==> Staging complete and all {len(REQUIRED_BUNDLE_FILES)} SHA256 checksums verified.")
         return 0
     finally:
         if tmp_dir.exists():
@@ -798,7 +819,17 @@ def cmd_verify_618(args: argparse.Namespace) -> int:
         "echo '=== nft list ruleset ==='; nft list ruleset 2>&1 | head -n 40 || true; "
         "echo '=== overlay & storage ==='; mount | grep -E 'other_vol|overlay' || true; df -h /mnt/other_vol 2>&1 || true; "
         "echo '=== network & wifi ==='; ip -4 addr show; iw dev 2>&1 || true; "
-        "echo '=== cgroup2 ==='; mount | grep cgroup || true"
+        "echo '=== cgroup2 ==='; mount | grep cgroup || true; "
+        "echo '=== acceptance gates ==='; "
+        "fail=0; "
+        "case \"$(uname -r)\" in 6.18*) echo 'GATE kernel=PASS' ;; *) echo 'GATE kernel=FAIL'; fail=1 ;; esac; "
+        "if [ -r /sys/kernel/btf/vmlinux ]; then echo 'GATE btf=PASS'; else echo 'GATE btf=FAIL'; fail=1; fi; "
+        "if nft list ruleset >/dev/null 2>&1; then echo 'GATE nftables=PASS'; else echo 'GATE nftables=FAIL'; fail=1; fi; "
+        "if grep -q 'rd08_isolated=1' /proc/cmdline 2>/dev/null; then "
+        "  if awk '$2 == \"/etc\" && $3 == \"overlay\" && $4 ~ /upperdir=\\/mnt\\/other_vol\\/openwrt\\/upper\\/etc(,|$)/ {ok=1} END{exit !ok}' /proc/mounts 2>/dev/null; "
+        "  then echo 'GATE etc_overlay=PASS'; else echo 'GATE etc_overlay=FAIL'; fail=1; fi; "
+        "fi; "
+        "exit $fail"
     )
     rc, out, err = run_remote(args, script, timeout=30.0)
     print(out.rstrip())
@@ -861,21 +892,43 @@ def cmd_boot_once(args: argparse.Namespace) -> int:
             return 3
         if bid and bid == before:
             # Still the stock boot that launched us: either quiescing, or the script
-            # stopped before the jump (then it has written its exit code).
-            rc, out, _ = run_remote(args, "grep RD08_BOOT_ONCE_EXIT /tmp/rd08-boot-once.log 2>/dev/null; "
-                                          "tail -n 25 /tmp/rd08-boot-once.log 2>/dev/null", timeout=8.0)
-            if "RD08_BOOT_ONCE_EXIT=" in out:
+            # stopped before the jump (then it has written its exit code). Network
+            # drops are expected right here during quiesce, so tolerate transient errors.
+            try:
+                rc, out, _ = run_remote(args, "grep RD08_BOOT_ONCE_EXIT /tmp/rd08-boot-once.log 2>/dev/null; "
+                                              "tail -n 25 /tmp/rd08-boot-once.log 2>/dev/null", timeout=8.0)
+            except HostKeyError as e:
+                print(str(e))
+                return 3
+            except Exception:
+                time.sleep(4)
+                continue
+            if rc == 0 and "RD08_BOOT_ONCE_EXIT=" in out:
                 print("==> boot-once stopped BEFORE the jump (stock never left):")
                 print(out.rstrip())
                 return 1
         elif bid:
-            rc, out, _ = run_remote(args, "uname -r", timeout=8.0)
+            try:
+                rc, out, _ = run_remote(args, "uname -r", timeout=8.0)
+            except HostKeyError as e:
+                print(str(e))
+                return 3
+            except Exception:
+                time.sleep(4)
+                continue
             rel = out.strip() if rc == 0 else ""
             print(f"==> Router is on a new boot ({bid}): kernel={rel or '?'}")
+            if rel.startswith("6.18"):
+                print("==> Linux 6.18 OpenWrt SSH is ONLINE! Running functional acceptance gate (verify-618)...")
+                vrc = cmd_verify_618(args)
+                if vrc == 0:
+                    print("==> SUCCESS: Linux 6.18 OpenWrt booted and passed acceptance gates.")
+                    return 0
+                print(f"==> DEGRADED: Linux 6.18 SSH is online, but verify-618 acceptance failed (rc={vrc}).")
+                return vrc
             if rel.startswith("6."):
-                print("==> SUCCESS: Linux 6.18 OpenWrt is UP! Running verify-618...")
-                cmd_verify_618(args)
-                return 0
+                print(f"==> ERROR: unexpected Linux 6.x kernel version '{rel}' (expected 6.18.*).")
+                return 1
             if rel.startswith("5.4"):
                 print("==> ROLLBACK DETECTED: Router returned to stock 5.4; collecting post-mortem logs...")
                 ts = time.strftime("%Y%m%d-%H%M%S")
@@ -919,19 +972,33 @@ def cmd_wdt_canary(args: argparse.Namespace) -> int:
     time.sleep(float(args.bite) + 5.0)
     no_bite_after = float(args.bite) + 30.0
     while time.monotonic() - start < float(args.timeout):
-        bid = remote_boot_id(args)
+        try:
+            bid = remote_boot_id(args)
+        except HostKeyError as e:
+            print(str(e))
+            return 3
         if bid and bid != before:
             print(f"==> Router is back on a new boot ({bid}); reading the canary result...")
-            rc, out, err = run_remote(args, f"sh {REMOTE_BOOT_DIR}/kexec-safe-boot.sh wdt-canary-result", timeout=45.0)
+            try:
+                rc, out, err = run_remote(args, f"sh {REMOTE_BOOT_DIR}/kexec-safe-boot.sh wdt-canary-result", timeout=45.0)
+            except HostKeyError as e:
+                print(str(e))
+                return 3
+            except Exception:
+                time.sleep(4)
+                continue
             print(out.rstrip())
             if err:
                 print(err.rstrip(), file=sys.stderr)
             return rc
         if bid == before and time.monotonic() - start > no_bite_after:
             print("==> FAIL: still the same boot well past the bite deadline -- no WDT bite happened.")
-            rc, out, _ = run_remote(args, f"sh {REMOTE_BOOT_DIR}/kexec-safe-boot.sh wdt-canary-result; "
-                                          "cat /tmp/rd08-wdt-canary.log", timeout=45.0)
-            print(out.rstrip())
+            try:
+                rc, out, _ = run_remote(args, f"sh {REMOTE_BOOT_DIR}/kexec-safe-boot.sh wdt-canary-result; "
+                                              "cat /tmp/rd08-wdt-canary.log", timeout=45.0)
+                print(out.rstrip())
+            except Exception as e:
+                print(f"==> WARN: could not read canary log: {e}", file=sys.stderr)
             return 1
         time.sleep(4)
 

@@ -122,9 +122,11 @@ rd08_setup_isolated_overlay() {
 	if mount -t overlay overlay \
 		-o "lowerdir=/etc,upperdir=$owrt_root/upper/etc,workdir=$owrt_root/work/etc" \
 		/etc >/dev/kmsg 2>&1; then
+		echo "$owrt_root/upper/etc" > /tmp/.rd08_etc_overlay_ok 2>/dev/null || true
 		echo "[rd08-preinit] Mounted isolated /etc overlay from $owrt_root" > /dev/kmsg
 		rd08_write_preinit_log "$owrt_root" "mounted /etc overlay (avail=${avail_kb:-?}k)"
 	else
+		rm -f /tmp/.rd08_etc_overlay_ok 2>/dev/null || true
 		echo "[rd08-preinit] WARN: overlayfs mount on /etc failed; using RAM /etc" > /dev/kmsg
 		rd08_write_preinit_log "$owrt_root" "overlay mount failed; fallback RAM /etc"
 	fi

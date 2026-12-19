@@ -26,6 +26,7 @@ static int g_copy_calls;
 static int g_copy_fail_at = -1;    /* fail the Nth (0-based) copy_from_user */
 static char g_last_log[512];
 static int g_failures;
+volatile unsigned long __cpu_online_mask = 1UL;
 
 int printk(const char *fmt, ...)
 {
@@ -177,21 +178,21 @@ static void check_wdt_sanitize(void)
 	sanitize_wdt_ticks(&bark, &bite);
 	CHECK(bark == 0 && bite == 0, "bite=0 -> fallback to wdt_timeout_sec");
 
-	bark = 4 * 32768; bite = 5 * 32768;
+	bark = 4 * 32000; bite = 5 * 32000;
 	sanitize_wdt_ticks(&bark, &bite);
 	CHECK(bark == 0 && bite == 0, "5 s bite (too short) -> fallback");
 
-	bark = 39 * 32768; bite = 40 * 32768;
+	bark = 39 * 32000; bite = 40 * 32000;
 	sanitize_wdt_ticks(&bark, &bite);
 	CHECK(bark == 0 && bite == 0, "40 s bite (too long) -> fallback");
 
 	bark = 0xea600; bite = 0xea600;
 	sanitize_wdt_ticks(&bark, &bite);
-	CHECK(bark == 0xea600 - 32768 && bite == 0xea600, "bark >= bite -> bark = bite - 1 s");
+	CHECK(bark == 0xea600 - 32000 && bite == 0xea600, "bark >= bite -> bark = bite - 1 s");
 
-	bark = 0; bite = 20 * 32768;
+	bark = 0; bite = 20 * 32000;
 	sanitize_wdt_ticks(&bark, &bite);
-	CHECK(bark == 19 * 32768 && bite == 20 * 32768, "bark=0 -> bark = bite - 1 s");
+	CHECK(bark == 19 * 32000 && bite == 20 * 32000, "bark=0 -> bark = bite - 1 s");
 }
 
 int main(void)
@@ -272,7 +273,34 @@ int main(void)
 		      (unsigned long long)covered);
 	}
 	memset(&st, 0, sizeof(st));
-	CHECK(ioc(RD08_KEXEC_IOC_STATUS, &st) == 0 && st.nr_segments == 1 && st.nr_pages == 6, "STATUS reports 1 segment / 6 pages");
+	CHECK(ioc(RD08_KEXEC_IOC_STATUS, &st) == 0 && st.nr_segments == 1 && st.nr_pages == 6 && st.trace_pa != 0,
+	      "STATUS reports 1 segment / 6 pages + owned trace_pa=0x%llx", (unsigned long long)st.trace_pa);
+
+	/* --- GPT #2: kmod-dry-run must succeed with secondary CPUs online; real EXEC & WDT canary must refuse --- */
+	__cpu_online_mask = 0xfUL;
+	g_kexec.boot.flags |= RD08_BOOT_FLAG_SKIP_DEV_SHUTDOWN;
+	CHECK(ioc(RD08_KEXEC_IOC_EXEC, NULL) == -EBUSY, "real EXEC refuses secondary CPUs online (-EBUSY)");
+	g_kexec.boot.flags |= RD08_BOOT_FLAG_DRY_RUN;
+	CHECK(ioc(RD08_KEXEC_IOC_EXEC, NULL) == 0, "DRY_RUN succeeds with 4 CPUs online");
+	{
+		struct rd08_kexec_wdt_canary wc;
+		memset(&wc, 0, sizeof(wc));
+		wc.magic = RD08_WDT_CANARY_MAGIC;
+		wc.bite_sec = 10;
+		wc.stamp = 12345;
+		CHECK(ioc(RD08_KEXEC_IOC_WDT_CANARY, &wc) == -EBUSY, "WDT_CANARY refuses secondary CPUs online (-EBUSY)");
+	}
+	__cpu_online_mask = 1UL;
+
+	/* --- New-5: first segment starting above boot.range_start must NOT raise min_dst_pa --- */
+	CHECK(ioc(RD08_KEXEC_IOC_RESET, NULL) == 0, "RESET for min_dst_pa check");
+	{
+		uint64_t tpa = 0;
+		CHECK(ioc(RD08_KEXEC_IOC_ALLOC_TRACE, &tpa) == 0 && tpa != 0, "ALLOC_TRACE returns owned PA");
+	}
+	CHECK(set_boot() == 0, "SET_BOOT for min_dst_pa check");
+	CHECK(add_seg(WIN_START + 0x2000000ULL, 4096, -1) == 0, "stage DTB segment above boot.range_start first");
+	CHECK(g_kexec.min_dst_pa == WIN_START, "min_dst_pa stays anchored at boot.range_start");
 
 	check_wdt_sanitize();
 

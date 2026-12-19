@@ -185,3 +185,20 @@ kexec 不走 reboot notifier。如果 WDT 咬复位时高通 download（crashdum
 - 已有 segment 时拒绝 `SET_BOOT`（`-EBUSY`）：已分配的源页只避开了旧的启动窗口，新窗口可能覆盖它们，trampoline 就会在读源页之前把它们覆盖掉。
 - EXEC 重新武装 WDT 前校验原厂 bark/bite：bite 不在 10–32 s 内就改用 `wdt_timeout_sec`；bark ≥ bite 时改为 bite − 1 s。
 - 测试 `tests/test_kmod_state.py`：把 `rd08_kexec.c` 原样编译成静态 aarch64 用户态程序（`tests/kmod_harness/` 提供假的 ABI 头），在 qemu-aarch64 下运行。覆盖上述各项、拷贝表与 payload 逐块一致，以及 RESET / 卸载后无内存泄漏。CI 安装 `qemu-user` 并强制运行；本地没有 qemu 时跳过，只做静态检查。
+
+---
+
+## 9. 第三轮 Review 修复（PR #1 补充取证 + P0/P1/P2 全量收口）
+
+基于 [REVIEW2_FOLLOWUP_EVIDENCE.md](REVIEW2_FOLLOWUP_EVIDENCE.md) 实机只读取证及独立静态审阅，本轮补修以下问题：
+
+1. **trampoline 全量 Set/Way 缓存清理（P0）**：实测 6.18 `Image` 文件长 `41,117,704 B`，头声明 `image_size = 41,484,288 B`，尾部有 **358 KiB** `.bss`/`init_pg_dir` 未被 copy 表覆盖。`arm64_trampoline.S` 在关 `SCTLR_EL1.M|C|I` 后、拷贝前增加标准 ARMv8 Set/Way 全量 L1D+L2 `dc cisw`，消除 `.bss`/`init_pg_dir` 与整机其余 RAM 的 Stage-1 脏行回写风险。
+2. **飞行黑匣子改用模块自有分配页（P1）**：`rd08_kexec.ko` 新增 `RD08_KEXEC_IOC_ALLOC_TRACE`，在 `SET_BOOT` 与 `WDT_CANARY` 中统一通过 `alloc_safe_page()` 分配自有 4 KiB 页（经 `STATUS.trace_pa` 返回），`rd08-kexec-load` 将其注入 Stage-2 `/memreserve/` 并持久化 PA 到 `$STATE_DIR/last_trace_pa` / `wdt_canary.meta`；彻底取消对未取得所有权的固定地址 `0x57f00000` 的写入。
+3. **修复 `kmod-dry-run` 副核误拒与 `__cpu_online_mask` 解析（P1）**：原厂 `CONFIG_KALLSYMS_ALL=n`，`__cpu_online_mask` 改为直接绑定 `EXPORT_SYMBOL(__cpu_online_mask)`（内核 `__ksymtab` 解析），并将副核在线 `-EBUSY` 硬门禁限定在非 `DRY_RUN` 的真实 `EXEC` 与 `WDT_CANARY`（并补齐 `handle_wdt_canary()` 的 `MPIDR == 0` 校验）。
+4. **收紧 `wdt-canary` 判定（P1）**：`handle_wdt_canary()` 仅在 `msr daifset, #0xf` 且 KPSS WDT 确认武装成功之后才向自有页写入 `WDT_CANARY` + `stamp`；`wdt-canary-result` 将重启、RAM 保留与复位源判定拆开，自有页未保留时一律返回 `INCONCLUSIVE`（退出码 `2`），不再把人工断电误判为 `PASS`；失败返回时恢复 `panic_on_rcu_stall` 并卸载模块。
+5. **修复 `/etc` overlay 健康检查门禁（P1）**：`openwrt/files/etc/init.d/rd08-healthcheck` 不再只检 `/mnt/other_vol`，而是通过 `/proc/mounts` 校验 `/etc` 实际以 `overlay` + `upperdir=/mnt/other_vol/openwrt/upper/etc` 挂载；空间不足或 overlay 失败退回 RAM `/etc` 时强制回滚且绝不清除 `kexec_trial`。
+6. **修正 `quiesce_stock_services()` 真实 `lsmod` 拓扑与 `deadman` 顺序（P1）**：按实机 `lsmod` 补齐 `monitor`/`smart_antenna`/`telemetry_agent`/`qca_mcs` 并将 `ath_pktlog`、`qca_nss_ppe_tun`/`vlan`/`vp`/`dp`/`ppe` 调整为严格叶节点优先拓扑序；PCIe 枚举改读 `/sys/bus/pci/devices/*`（原厂无 `lspci`）并先 `unbind` `cnss_pci` 再 `remove`；`start_deadman()` 改为先 `sync; reboot -f` 再 `sysrq b`。
+7. **宿主机 `rd08-bringup.py` 与 bundle 收口（P1/P2）**：`boot-once`/`wdt-canary` 轮询循环补齐 `run_remote()` 网络异常捕获；`boot-once` 严格匹配 `6.18` 并将 `verify-618` 改为真实功能验收门禁（BTF/nftables/overlay）；`--use-system-ssh` 显式拒绝不支持的 `--host-key`/`--accept-new-host-key` 组合；bundle 与 staging 清单纳入 `seed-stock-config.sh`（共 8 文件）。
+8. **`reserved-memory` 严格校验 `no-map` 与准确必保表（P2）**：`fdt_collect_reserved_ex()` 采集 `no-map`/`reusable` 属性并拒绝缺少 `no-map` 或带 `reusable` 的节点；移除 disabled `qcn9224_pcie0`（原表 82 MiB 笔误）与动态 `dma_pool1@1` 固定地址假设，DTS 精确保留 `mlo_global_mem_0@4db00000` + `qcn9224_pcie1@51e00000` + `rsvd_vendor@56200000` + `ramoops@7e000000`。
+9. **Wi-Fi `board-2.bin` 补齐 `BD_IE_REGDB` 支持（P2）**：`ath12k-board2.py` 新增 `--regdb` / `lookup-regdb` / `extract-regdb`，`apply-rd08-port.sh` 优先封装 `openwrt/wifi-board/regdb-xiaomi_be6500-pro.bin`，缺省时自动从上游 `board-xiaomi_be6500.*` 提取 `BD_IE_REGDB` 封装进 `board-2.bin`。
+10. **杂项修复**：修正 `stage_segment()` 首个段起点高于 `boot.range_start` 时覆写 `min_dst_pa` 的 Bug；`RD08_WDT_TICKS_PER_SEC` 对齐实机 `sleep_clk = 32000 Hz`；移除已被取代的 `docs/KEXEC_RISK_FROM_REVERSE_ENGINEERING.md` 并修正 `UBOOT_REVERSE_ENGINEERING.md` 三处事实笔误。
