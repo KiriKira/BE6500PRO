@@ -66,16 +66,25 @@ def check_tool(bd2):
             if bd2.lookup(blob, wrong) is not None:
                 fail("%s: lookup of wrong name %r matched" % (radio, wrong))
 
-    # Several boards / several names per board, odd sizes (padding paths).
-    a, b = b"A" * 13, b"B" * 7
-    blob = bd2.build([(["n1", "n1-alias"], a), (["n2"], b)])
+    # Several boards / several names per board + optional BD_IE_REGDB, odd sizes.
+    a, b, rdb = b"A" * 13, b"B" * 7, b"R" * 19
+    blob = bd2.build([(["n1", "n1-alias"], a), (["n2"], b)], regdb_entries=[(["n1"], rdb)])
     if bd2.lookup(blob, "n1") != a or bd2.lookup(blob, "n1-alias") != a or bd2.lookup(blob, "n2") != b:
         fail("multi-entry lookup")
+    if bd2.lookup_regdb(blob, "n1") != rdb or bd2.extract_first_regdb(blob) != rdb:
+        fail("regdb lookup/extract failed")
+    if bd2.lookup_regdb(blob, "n2") is not None:
+        fail("regdb matched wrong name")
     if bd2.lookup(blob, "n3") is not None:
         fail("unknown name matched")
     try:
-        bd2.lookup(blob[:-8], "n2")
+        bd2.lookup(blob[:-8], "n3")
         fail("truncated container must be rejected")
+    except ValueError:
+        pass
+    try:
+        bd2.lookup_regdb(blob[:-8], "n1")
+        fail("truncated regdb IE must be rejected")
     except ValueError:
         pass
 
@@ -89,7 +98,14 @@ def make_fake_tree(root, bd2):
     (root / "package/firmware/ipq-wifi/Makefile").write_text(
         "ALLWIFIBOARDS:= \\\n\txiaomi_be6500 \\\n\tother\n"
         "$(eval $(call generate-ipq-wifi-package,xiaomi_be6500,Xiaomi BE6500))\n")
-    # gl-be6500 reference containers, as shipped by the tree.
+    # gl-be6500 & xiaomi_be6500 reference containers with BD_IE_REGDB, as shipped by the tree.
+    fake_regdb = b"REGDB" * 17
+    (src / "board-xiaomi_be6500.ipq5332").write_bytes(
+        bd2.build([(["bus=ahb,qmi-chip-id=0,qmi-board-id=18"], b"M" * 64)],
+                  regdb_entries=[(["bus=ahb,qmi-chip-id=0,qmi-board-id=18"], fake_regdb)]))
+    (src / "board-xiaomi_be6500.qcn9274").write_bytes(
+        bd2.build([(["bus=pci,qmi-chip-id=0,qmi-board-id=2"], b"N" * 64)],
+                  regdb_entries=[(["bus=pci,qmi-chip-id=0,qmi-board-id=2"], fake_regdb)]))
     (src / "board-glinet_gl-be6500.ipq5332").write_bytes(
         bd2.build([(["bus=ahb,qmi-chip-id=0,qmi-board-id=18"], b"G" * 64)]))
     (src / "board-glinet_gl-be6500.qcn9274").write_bytes(
@@ -112,6 +128,8 @@ def check_apply(bd2):
                 fail("%s: ipq-wifi src file is not a board-2.bin container" % radio)
             if bd2.lookup(inst, name) != raw:
                 fail("%s: installed board-2.bin does not resolve %r to the stock BDF" % (radio, name))
+            if bd2.lookup_regdb(inst, name) != b"REGDB" * 17:
+                fail("%s: installed board-2.bin missing BD_IE_REGDB for %r" % (radio, name))
             fallback = root / "files/lib/firmware" / fw_dir / "board.bin"
             if not fallback.is_file() or hashlib.sha256(fallback.read_bytes()).hexdigest() != digest:
                 fail("%s: raw board.bin fallback missing or wrong at %s" % (radio, fallback))
@@ -123,6 +141,23 @@ def check_apply(bd2):
         r = subprocess.run(["bash", str(APPLY), str(root)], capture_output=True, text=True)
         if r.returncode != 0:
             fail("second apply run failed:\n" + r.stderr)
+
+    # Without any BD_IE_REGDB source, apply-rd08-port.sh must fail loudly unless
+    # RD08_ALLOW_MISSING_REGDB=1 is explicitly passed.
+    with tempfile.TemporaryDirectory() as d:
+        root = pathlib.Path(d) / "wrt_noregdb"
+        make_fake_tree(root, bd2)
+        src = root / "package/firmware/ipq-wifi/src"
+        for p in ("board-xiaomi_be6500.ipq5332", "board-xiaomi_be6500.qcn9274"):
+            (src / p).unlink()
+        r = subprocess.run(["bash", str(APPLY), str(root)], capture_output=True, text=True)
+        if r.returncode == 0 or "no BD_IE_REGDB source found" not in r.stderr:
+            fail("expected apply-rd08-port.sh to fail without regdb source\nRC=%d\nSTDERR:%s"
+                 % (r.returncode, r.stderr))
+        env = dict(os.environ, RD08_ALLOW_MISSING_REGDB="1")
+        r2 = subprocess.run(["bash", str(APPLY), str(root)], env=env, capture_output=True, text=True)
+        if r2.returncode != 0:
+            fail("expected RD08_ALLOW_MISSING_REGDB=1 override to succeed:\n" + r2.stderr)
 
 
 def main():

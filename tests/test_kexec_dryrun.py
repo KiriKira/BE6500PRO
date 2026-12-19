@@ -87,6 +87,8 @@ def main():
         run_case(loader, good_img, dtb, im_path, ks_path, ["--entry", "0x4a000000"], False)
         # Reject DTB overlapping ramoops@7e000000
         run_case(loader, good_img, dtb, im_path, ks_path, ["--entry", "0x58000000", "--dtb-addr", "0x7e000000"], False)
+        # Reject DTB whose +RD08_DTB_TRACE_SLACK (64 B) spills into ramoops@7e000000
+        run_case(loader, good_img, dtb, im_path, ks_path, ["--entry", "0x58000000", "--dtb-addr", "0x7dffff00"], False)
         # Reject DTB overlapping upper reserved region 0x7e4f4000
         run_case(loader, good_img, dtb, im_path, ks_path, ["--entry", "0x58000000", "--dtb-addr", "0x7e500000"], False)
         # Reject DTB overlapping kernel BSS

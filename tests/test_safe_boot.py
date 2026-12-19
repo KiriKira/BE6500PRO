@@ -117,9 +117,18 @@ def main() -> None:
         # and user PDs stop before the root Q6.
         assert q.index("rmmod_list ecm_wifi_plugin") < q.index("/sys/class/remoteproc"), \
             "Wi-Fi drivers must be unloaded before remoteprocs are stopped"
+        assert "monitor smart_antenna telemetry_agent ath_pktlog" in q, \
+            "Wi-Fi leaf holders must be unloaded before wifi_3_0/qca_ol/umac/qdf"
+        assert q.index("qca_nss_ppe_tunipip6") < q.index("qca_nss_ppe_tun "), \
+            "PPE tunnel users must unload before qca_nss_ppe_tun"
+        assert q.index("qca_nss_dp") < q.index("qca_nss_ppe "), \
+            "qca_nss_dp must unload before qca_nss_ppe"
         assert "for pass in userpd pci root" in q, "remoteproc stop must be PD-ordered"
         assert q.index("/sys/class/remoteproc") < q.index("rmmod_list qca_nss_ppe_bridge_mgr"), \
             "NSS/PPE teardown should come last"
+        assert "sync & sleep 5; echo b > /proc/sysrq-trigger 2>/dev/null; sleep 2; reboot -f -n" in text, \
+            "dead-man must bound sync (background + 5 s), then sysrq b, then reboot -f -n"
+        assert "sync; reboot -f;" not in text, "dead-man must not block on a foreground sync"
         assert 'deadman_report "quiesce done"' in text, "dead-man budget report missing"
         assert "[rd08-kexec +$(uptime_s)s]" in text, "log lines must carry uptime stamps"
 
@@ -149,11 +158,19 @@ def main() -> None:
 
         res = run_safe_boot(script, "wdt-canary", canary_env, "10")
         assert res.returncode == 1, res.stdout + res.stderr
-        assert "loader --wdt-canary 10" in res.stdout, res.stdout
-        assert "returned rc=4" in flag.read_text(encoding="utf-8")
+        assert "loader --wdt-canary 10 --canary-file" in res.stdout, res.stdout
+        assert "returned-no-bite rc=4" in flag.read_text(encoding="utf-8")
         res = run_safe_boot(script, "wdt-canary-result", canary_env)
         assert res.returncode == 1 and "RESULT: FAIL" in res.stdout, res.stdout
         assert not flag.exists() and done.exists()
+
+        # Pre-arm failure (rc=5) must be distinguished from no-bite FAIL.
+        loader.write_text("#!/bin/sh\necho \"loader $*\"\nexit 5\n", encoding="utf-8")
+        res = run_safe_boot(script, "wdt-canary", canary_env, "10")
+        assert res.returncode == 1 and "returned-pre-arm rc=5" in flag.read_text(encoding="utf-8")
+        res = run_safe_boot(script, "wdt-canary-result", canary_env)
+        assert res.returncode == 1 and "RESULT: ERROR (not armed)" in res.stdout, res.stdout
+        assert not flag.exists() and "result ERROR-not-armed" in done.read_text(encoding="utf-8")
 
         boot_id = pathlib.Path("/proc/sys/kernel/random/boot_id").read_text().strip()
         flag.write_text("armed 1700000000 boot_id=%s bite=10s\n" % boot_id, encoding="utf-8")
@@ -161,30 +178,98 @@ def main() -> None:
         assert res.returncode == 1 and "RESULT: PENDING" in res.stdout, res.stdout
         assert flag.exists()
 
+        # 7b. Owned page kept matching WDT_CANARY stamp -> still INCONCLUSIVE (rc=2, NEVER PASS / rc=0)
+        #     because stock 5.4 exposes no hardware reset-reason register; never probes unowned 0x57f00000.
+        meta = state_dir / "wdt_canary.meta"
         dumper = boot_dir / "ramoops-dump"
-        dumper.write_text(
-            "#!/bin/sh\necho '  stage        : 15 WDT_CANARY (bite test)'\n"
-            "echo '  canary_ts    : 1700000001'\n", encoding="utf-8")
-        dumper.chmod(0o755)
-        flag.write_text("armed 1700000000 boot_id=00000000-0000-0000-0000-000000000000 bite=10s\n",
-                        encoding="utf-8")
+
+        def page_dumper(stamps):
+            body = "#!/bin/sh\necho \"dumper $*\"\ncase \"$*\" in\n"
+            for addr, ts in stamps.items():
+                body += ("*\"--addr %s \"*) echo '  stage        : 15 WDT_CANARY (bite test)'; "
+                         "echo '  canary_ts    : %s' ;;\n" % (addr, ts))
+            body += "*) echo 'no RD8T magic'; exit 3 ;;\nesac\n"
+            dumper.write_text(body, encoding="utf-8")
+            dumper.chmod(0o755)
+
+        def arm_again():
+            flag.write_text("armed 1700000000 boot_id=00000000-0000-0000-0000-000000000000 bite=10s\n",
+                            encoding="utf-8")
+            meta.write_text("trace_pa=0x56412000 stamp=1700000001\n", encoding="utf-8")
+
+        page_dumper({"0x56412000": "1700000001"})
+        arm_again()
         res = run_safe_boot(script, "wdt-canary-result", canary_env)
-        assert res.returncode == 0 and "RESULT: PASS" in res.stdout, res.stdout + res.stderr
-        assert "SURVIVED" in res.stdout, res.stdout
-        assert not flag.exists() and "result PASS" in done.read_text(encoding="utf-8")
+        assert res.returncode == 2 and "RESULT: INCONCLUSIVE" in res.stdout, res.stdout + res.stderr
+        assert "RESULT: PASS" not in res.stdout, res.stdout
+        assert "--addr 0x56412000" in res.stdout, res.stdout
+        assert "0x57f00000" not in res.stdout, res.stdout
+        assert "CHECK: rebooted=yes" in res.stdout, res.stdout
+        assert "CHECK: trace_preserved=yes" in res.stdout, res.stdout
+        assert "CHECK: wdt_bite_confirmed=inconclusive" in res.stdout, res.stdout
+        assert not flag.exists() and "result INCONCLUSIVE-warm-reset" in done.read_text(encoding="utf-8")
+
+        # A stale WDT_CANARY record from an older canary run must not count as trace_preserved=yes.
+        page_dumper({"0x56412000": "1600000000"})
+        arm_again()
+        res = run_safe_boot(script, "wdt-canary-result", canary_env)
+        assert res.returncode == 4 and "RESULT: INCONCLUSIVE" in res.stdout, res.stdout + res.stderr
+        assert "CHECK: trace_preserved=no" in res.stdout, res.stdout
+        assert "result INCONCLUSIVE-no-trace" in done.read_text(encoding="utf-8")
 
         res = run_safe_boot(script, "status", canary_env)
         assert "WDT_CANARY=DONE" in res.stdout, res.stdout
 
-        # Rebooted but the stamped page is gone -> only an UNCONFIRMED pass.
+        # Rebooted but owned canary page did not survive -> INCONCLUSIVE (rc=4), NEVER PASS.
         dumper.write_text("#!/bin/sh\necho 'no RD8T magic'\nexit 3\n", encoding="utf-8")
-        flag.write_text("armed 1700000000 boot_id=00000000-0000-0000-0000-000000000000 bite=10s\n",
-                        encoding="utf-8")
+        arm_again()
         res = run_safe_boot(script, "wdt-canary-result", canary_env)
-        assert res.returncode == 0 and "PASS (unconfirmed)" in res.stdout, res.stdout + res.stderr
-        assert "result PASS-unconfirmed" in done.read_text(encoding="utf-8")
+        assert res.returncode == 4 and "RESULT: INCONCLUSIVE" in res.stdout, res.stdout + res.stderr
+        assert "CHECK: trace_preserved=no" in res.stdout, res.stdout
+        assert "result INCONCLUSIVE-no-trace" in done.read_text(encoding="utf-8")
 
-    print("safe-boot state machine tests passed (7 cases)")
+        # 8. dump-log reads ONLY the owned page recorded in last_trace_pa and compares
+        #    the unique per-EXEC attempt_id (never reuses trace_pa as session ID, never probes 0x57f00000).
+        dumper.write_text(
+            "#!/bin/sh\necho \"dumper $*\"\ncase \"$*\" in\n"
+            "*\"--addr 0x5a001000 \"*) echo '  stage        : 7 -> TRAMP_MMU_OFF'; "
+            "echo '  attempt_id   : 0x1122334455667788 (unique per-EXEC session ID; compare last_trace_pa)' ;;\n"
+            "esac\n", encoding="utf-8")
+        (state_dir / "last_trace_pa").write_text(
+            "trace_pa=0x5a001000 attempt_id=0x1122334455667788\n", encoding="utf-8")
+        res = run_safe_boot(script, "dump-log", canary_env)
+        assert "0x57f00000" not in res.stdout, res.stdout
+        assert "--addr 0x5a001000 --dump-trace" in res.stdout, res.stdout
+        assert "attempt_id: MATCH (0x1122334455667788)" in res.stdout, res.stdout
+
+        # Same trace_pa reused on a new EXEC attempt with a different attempt_id -> STALE.
+        (state_dir / "last_trace_pa").write_text(
+            "trace_pa=0x5a001000 attempt_id=0x9988776655443322\n", encoding="utf-8")
+        res = run_safe_boot(script, "dump-log", canary_env)
+        assert "attempt_id: STALE" in res.stdout, res.stdout
+
+        # 8b. Trusted fallback: when last_trace_pa is missing, dump-log recovers BOTH
+        #     trace_pa and attempt_id together from the current attempt's last_boot.log.
+        (state_dir / "last_trace_pa").unlink()
+        (state_dir / "last_boot.log").write_text(
+            "=== Stage-1 kexec attempt ===\n"
+            "  trace  : module-owned PA 0x5a001000 attempt_id=0x1122334455667788 (4 KiB, added to /memreserve/)\n",
+            encoding="utf-8")
+        res = run_safe_boot(script, "dump-log", canary_env)
+        assert "source=last_boot.log" in res.stdout, res.stdout
+        assert "--addr 0x5a001000 --dump-trace" in res.stdout, res.stdout
+        assert "attempt_id: MATCH (0x1122334455667788)" in res.stdout, res.stdout
+        # Must NOT recover a bare PA without attempt_id.
+        (state_dir / "last_boot.log").write_text("  trace  : module-owned PA 0x5a001000\n", encoding="utf-8")
+        res = run_safe_boot(script, "dump-log", canary_env)
+        assert "(no last_trace_pa recorded)" in res.stdout, res.stdout
+
+        # 9. Preinit overlay must NOT blindly fall back to ${ubi_dev}_0 when named volume is absent.
+        preinit = pathlib.Path(script).resolve().parent.parent / "openwrt/files/lib/preinit/75_rd08_isolated_overlay"
+        preinit_txt = preinit.read_text(encoding="utf-8")
+        assert 'ubi_vol="/dev/${ubi_dev}_0"' not in preinit_txt, "preinit must not fall back blindly to _0"
+
+    print("safe-boot state machine tests passed (10 cases)")
 
 
 if __name__ == "__main__":

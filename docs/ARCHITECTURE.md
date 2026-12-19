@@ -26,7 +26,7 @@
 * `0x40000000 - 0x49afffff`：原厂 5.4 内核占用；
 * `0x49b00000 - 0x562fffff`：高通 TZ / TME / SMEM / U-Boot / WCNSS / MLO / QCN9224 硬件保护保留区（**绝对禁区**）；
 * `0x56300000 - 0x7dffffff`：**安全可用连续物理内存窗**（`rd08_kexec.ko` 与 `rd08-kexec-load` 双重硬校验所有分段与暂存分配页必须落在此区间，且避开如下诊断页）：
-  * `0x57f00000 - 0x57f00fff`（`4 KiB`）：**主 `kexec` 飞行黑匣子 (`RD08_TRACE_LOW_PHYS_ADDR`, `RD8T`)**。实测原厂 `5.4.213` 重启时会在 `0x7e4f4000` 下方通过 top-down `memblock` 分配内核心态空间（将 `0x7e100000` 覆写为 `0x57ac6e9d` = `STACK_END_MAGIC`），因此将主黑匣子迁至内核入口紧下方的低地址物理页，精确区分卡在 `device_shutdown()`、`syscore_shutdown()`、`gic_cpu_if_down()`、还是 MMU-off 汇编搬运步，并回传 `bytes_copied` 与目标地址魔数；
+  * **`kexec` 飞行黑匣子（`RD8T`，`4 KiB`，无固定地址）**：`rd08_kexec.ko` 通过 `alloc_safe_page()` 自己分配的页（避开 boot window，优先选 `0x60000000` 以下），PA 经 `STATUS.trace_pa` 返回；`rd08-kexec-load` 把它注入 Stage-2 `/memreserve/`，并与每次 EXEC 唯一的 `attempt_id` 一起写入 `last_trace_pa`。模块不写任何未取得所有权的固定地址。实测原厂 `5.4.213` 重启时自顶向下分配（`0x7e100000` 被覆写为 `0x57ac6e9d` = `STACK_END_MAGIC`），所以偏好低地址；但这一页在原厂重启后不保证保留，能否保留由 `wdt-canary-result` 的 `trace_preserved` 实测。记录可区分卡在 `device_shutdown()`、`syscore_shutdown()`、`gic_cpu_if_down()`、Set/Way 缓存清理还是 MMU-off 汇编搬运步，并回传 `bytes_copied` 与目标地址魔数；
   * `0x58000000`：`Image`（含内嵌 zstd initramfs，实测 `41,117,704 B`）；
   * `0x5a800000`：`rd08.dtb`（自动紧跟 `kernel_load_pa + image_size` 并按 `2 MiB` 对齐，实测 `30,872 B`）；
 * `0x7e000000 - 0x7e0fffff`（`1 MiB`）：专属保留给 Linux 6.18 的 **`pstore/ramoops` (`no-map`)**，记录内核早期 console 与 panic 栈；
@@ -77,12 +77,12 @@
    sh /data/other/openwrt-boot/kexec-safe-boot.sh dry-run
    sh /data/other/openwrt-boot/kexec-safe-boot.sh test-persist
    ```
-   受 `CONFIG_STRICT_DEVMEM=y` 约束，`test-persist` 通过 `/dev/rd08_kexec`（`RD08_KEXEC_IOC_READ_DIAG`）纯只读回读 `0x57f00000`、`0x7e000000` 与 `0x7e100000`，绝不覆写未保留的现网内存。
+   受 `CONFIG_STRICT_DEVMEM=y` 约束，`test-persist` 通过 `/dev/rd08_kexec`（`RD08_KEXEC_IOC_READ_DIAG`）纯只读回读 `0x7e000000`（ramoops）与 `0x7e100000`（legacy trace），绝不覆写未保留的现网内存。
 3. **Step 3 — 完整 `.ko` 驱动分配 + 2 MiB idmap + WDT MMIO 演练（零断网、不停机）**
    ```sh
    sh /data/other/openwrt-boot/kexec-safe-boot.sh kmod-dry-run
    ```
-   验证 `alloc_safe_page`、`AT S1E1R`、无重叠检查、2 MiB idmap 页表构造、KPSS WDT 寄存器只读读取（`EN/STS/BARK/BITE`）与 `0x57f00000` 线性映射一致性，并安全卸载模块。
+   验证 `alloc_safe_page`、`AT S1E1R`、无重叠检查、2 MiB idmap 页表构造、KPSS WDT 寄存器只读读取（`EN/STS/BARK/BITE`）与自有 trace 页分配，并安全卸载模块。
 4. **Step 4 — 首次单次跳转试飞**
    ```sh
    sh /data/other/openwrt-boot/kexec-safe-boot.sh boot-once
@@ -91,7 +91,7 @@
    ```sh
    sh /data/other/openwrt-boot/kexec-safe-boot.sh dump-log
    ```
-   注：`boot-once` 会把 `[loader] step 1..4` 过程日志持久化写入 `/data/other_vol/openwrt/state/last_boot.log`，`dump-log` 会依次展示 `0x57f00000` 主黑匣子、`0x7e100000` 回退黑匣子、`last_boot.log`、`ramoops` 及 `last_618_*.log`。
+   注：`boot-once` 会把 `[loader] step 1..4` 过程日志持久化写入 `/data/other_vol/openwrt/state/last_boot.log`，`dump-log` 会依次展示模块自有黑匣子页（按 `last_trace_pa` 读取，并给出 `attempt_id` 的 MATCH / STALE / MISSING 结论）、`0x7e100000` 回退黑匣子、`last_boot.log`、`ramoops` 及 `last_618_*.log`。
 5. **Step 5 — Flight Recorder Stage 故障速查与隔离参数**
 
 | `dump-log` 黑匣子卡住阶段 | 定位结论 | 下一步隔离排查参数 |

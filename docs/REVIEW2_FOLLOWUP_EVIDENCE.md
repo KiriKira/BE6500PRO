@@ -8,7 +8,7 @@
 
 ## 0. 先说更正：R2 的源码依据
 
-上一轮我在 [`KEXEC_RISK_FROM_REVERSE_ENGINEERING.md`](KEXEC_RISK_FROM_REVERSE_ENGINEERING.md) 里写「secondary cores 完全没停」是**错的**。源码在 `tools/rd08-kexec-load.c`：
+上一轮我在 `KEXEC_RISK_FROM_REVERSE_ENGINEERING.md`（PR #3 已删除该文档，见 [REVIEW_FIXES.md](REVIEW_FIXES.md) §9.10）里写「secondary cores 完全没停」是**错的**。源码在 `tools/rd08-kexec-load.c`：
 
 ```c
 static int ensure_single_cpu0(void)

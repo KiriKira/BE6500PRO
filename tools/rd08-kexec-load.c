@@ -17,6 +17,9 @@
 
 #define ARM64_IMAGE_MAGIC 0x644d5241U /* "ARM\x64" LE */
 #define ALIGN_UP(x, a)    (((x) + ((a) - 1ULL)) & ~((a) - 1ULL))
+/* Growth of the stage-2 DTB when the owned trace page is added to /memreserve/
+ * after SET_BOOT: one 16-byte (addr, size) pair, rounded up for section padding. */
+#define RD08_DTB_TRACE_SLACK 64ULL
 
 struct arm64_image_header {
 	uint32_t code0;
@@ -168,53 +171,39 @@ static int validate_pa_range(const char *label, uint64_t pa, uint64_t size,
 }
 
 /*
- * Stock (Linux 5.4) firmware/TZ-owned no-map regions that the stage-2 (6.18)
- * DTB MUST also keep out of the page allocator. The TEE survives kexec and may
- * still protect or DMA into these; if 6.18 treats any as plain RAM, access
- * faults or silent corruption follow. Derived from the stock FDT reserved-memory
- * (see docs/UBOOT_REVERSE_ENGINEERING.md). [start, start+size).
+ * Active stock (Linux 5.4) firmware/TZ-owned fixed no-map regions verified from
+ * /sys/firmware/fdt (docs/REVIEW2_FOLLOWUP_EVIDENCE.md §1) that the stage-2
+ * (6.18) DTB MUST keep as `no-map` (non-reusable) so 6.18 never allocates or
+ * speculatively maps into TEE / SMEM / WCSS / QCN9224 memory.
+ *
+ * Excluded intentionally (verified in stock FDT):
+ *   - qcn9224_pcie0@4ec00000 (0x03200000 = 50 MiB): status="disabled" in stock FDT
+ *   - dma_pool1@1: size-only (0x900000), no fixed `reg` in stock FDT
+ *   - Stage-1 flight recorder: dynamically allocated owned page added to /memreserve/
  */
 struct req_reserved {
 	const char *name;
 	uint64_t start;
 	uint64_t size;
+	int require_nomap; /* 1 = must be covered by non-reusable `no-map` /reserved-memory */
 };
 
 static const struct req_reserved g_required_reserved[] = {
-	{ "tzapp",          0x49b00000ULL, 0x00600000ULL },
-	{ "bootloader",     0x4a100000ULL, 0x00400000ULL },
-	{ "sbl",            0x4a500000ULL, 0x00100000ULL },
-	{ "tz",             0x4a600000ULL, 0x00200000ULL },
-	{ "smem",           0x4a800000ULL, 0x00100000ULL },
-	{ "q6/wcss",        0x4a900000ULL, 0x02a00000ULL }, /* stock WCNSS..caldb; 6.18 q6_region covers */
-	{ "mlo_global",     0x4db00000ULL, 0x01100000ULL },
-	{ "qcn9224_pcie0",  0x4ec00000ULL, 0x05200000ULL },
-	{ "qcn9224_pcie1",  0x51e00000ULL, 0x03200000ULL },
-	{ "rsvd_vendor",    0x56200000ULL, 0x00100000ULL },
-	{ "flight_recorder",0x57f00000ULL, 0x00001000ULL },
-	{ "ramoops",        0x7e000000ULL, 0x00100000ULL },
-	{ "dma_pool1",      0x7f700000ULL, 0x00900000ULL },
+	{ "tzapp",          0x49b00000ULL, 0x00600000ULL, 1 },
+	{ "bootloader",     0x4a100000ULL, 0x00400000ULL, 1 },
+	{ "sbl",            0x4a500000ULL, 0x00100000ULL, 1 },
+	{ "tz",             0x4a600000ULL, 0x00200000ULL, 1 },
+	{ "smem",           0x4a800000ULL, 0x00100000ULL, 1 },
+	{ "q6/wcss",        0x4a900000ULL, 0x02a00000ULL, 1 }, /* stock WCNSS..caldb; 6.18 wcss@4a900000 covers */
+	{ "mlo_global",     0x4db00000ULL, 0x01100000ULL, 1 },
+	{ "qcn9224_pcie1",  0x51e00000ULL, 0x03200000ULL, 1 }, /* 50 MiB active QCN9224 on pcie1 */
+	{ "rsvd_vendor",    0x56200000ULL, 0x00100000ULL, 1 },
+	{ "ramoops",        0x7e000000ULL, 0x00100000ULL, 1 },
 };
 
-/*
- * Verify every required stock no-map range is covered by the reserved regions
- * declared in the stage-2 DTB. Regions that overlap or touch are merged first:
- * the kernel reserves each node independently, so several nodes that tile a
- * stock carveout (e.g. a SoC dtsi splitting q6 into q6_region + q6_etr) protect
- * it just as well as one node does. Returns the number of UNPROTECTED ranges
- * (0 = ok), or -1 if the DTB could not be parsed.
- */
-static int verify_stage2_reserved(const uint8_t *dtb, size_t len)
+static size_t merge_spans(uint64_t *rs, uint64_t *rsz, size_t nr, uint64_t *ms, uint64_t *me)
 {
-	static uint64_t rs[256], rsz[256], ms[256], me[256];
-	size_t nr = 0, nm = 0, i, j;
-	size_t n_req = sizeof(g_required_reserved) / sizeof(g_required_reserved[0]);
-	int unprotected = 0;
-
-	if (fdt_collect_reserved(dtb, len, rs, rsz, 256, &nr) != 0) {
-		fprintf(stderr, "ERROR: could not parse reserved-memory from stage-2 DTB\n");
-		return -1;
-	}
+	size_t i, j, nm = 0;
 
 	/* Insertion sort by start address (nr <= 256). */
 	for (i = 1; i < nr; i++) {
@@ -226,7 +215,6 @@ static int verify_stage2_reserved(const uint8_t *dtb, size_t len)
 		rs[j] = a;
 		rsz[j] = b;
 	}
-	/* Merge overlapping or adjacent regions into disjoint spans. */
 	for (i = 0; i < nr; i++) {
 		uint64_t s0 = rs[i];
 		uint64_t e0 = rs[i] + rsz[i];
@@ -241,30 +229,124 @@ static int verify_stage2_reserved(const uint8_t *dtb, size_t len)
 			nm++;
 		}
 	}
+	return nm;
+}
+
+static int span_covers(const uint64_t *ms, const uint64_t *me, size_t nm, uint64_t qs, uint64_t qe)
+{
+	size_t j;
+	for (j = 0; j < nm; j++) {
+		if (ms[j] <= qs && me[j] >= qe)
+			return 1;
+	}
+	return 0;
+}
+
+/*
+ * Verify every required active stock no-map range is covered by non-reusable
+ * `no-map` /reserved-memory spans in the stage-2 DTB (merging adjacent/overlapping
+ * spans first). Regions lacking `no-map`, marked `reusable`, or only in /memreserve
+ * are rejected for require_nomap entries.
+ */
+static int verify_stage2_reserved(const uint8_t *dtb, size_t len)
+{
+	static uint64_t rs[256], rsz[256];
+	static uint32_t rfl[256];
+	static uint64_t nm_s[256], nm_sz[256], all_s[256], all_sz[256];
+	static uint64_t nm_ms[256], nm_me[256], all_ms[256], all_me[256];
+	size_t nr = 0, n_nm = 0, n_all = 0, nm_cnt = 0, all_cnt = 0, i;
+	size_t n_req = sizeof(g_required_reserved) / sizeof(g_required_reserved[0]);
+	int unprotected = 0;
+
+	if (fdt_collect_reserved_ex(dtb, len, rs, rsz, rfl, 256, &nr) != 0) {
+		fprintf(stderr, "ERROR: could not parse reserved-memory from stage-2 DTB\n");
+		return -1;
+	}
+
+	for (i = 0; i < nr; i++) {
+		if (rfl[i] & FDT_RSV_REUSABLE)
+			continue; /* reusable (CMA) is NOT fixed no-map protection */
+		all_s[n_all] = rs[i];
+		all_sz[n_all] = rsz[i];
+		n_all++;
+		if (rfl[i] & FDT_RSV_NO_MAP) {
+			nm_s[n_nm] = rs[i];
+			nm_sz[n_nm] = rsz[i];
+			n_nm++;
+		}
+	}
+
+	nm_cnt = merge_spans(nm_s, nm_sz, n_nm, nm_ms, nm_me);
+	all_cnt = merge_spans(all_s, all_sz, n_all, all_ms, all_me);
 
 	for (i = 0; i < n_req; i++) {
 		uint64_t qs = g_required_reserved[i].start;
 		uint64_t qe = qs + g_required_reserved[i].size;
-		int covered = 0;
-		for (j = 0; j < nm; j++) {
-			if (ms[j] <= qs && me[j] >= qe) {
-				covered = 1;
-				break;
+		int ok = g_required_reserved[i].require_nomap
+			? span_covers(nm_ms, nm_me, nm_cnt, qs, qe)
+			: span_covers(all_ms, all_me, all_cnt, qs, qe);
+		if (!ok) {
+			if (g_required_reserved[i].require_nomap &&
+			    span_covers(all_ms, all_me, all_cnt, qs, qe)) {
+				fprintf(stderr,
+				        "ERROR: stage-2 DTB reserves '%s' [0x%llx..0x%llx) WITHOUT `no-map` (linear map still exposes TZ/FW memory)\n",
+				        g_required_reserved[i].name,
+				        (unsigned long long)qs, (unsigned long long)qe);
+			} else {
+				fprintf(stderr,
+				        "ERROR: stage-2 DTB does NOT reserve stock no-map region '%s' [0x%llx..0x%llx)\n",
+				        g_required_reserved[i].name,
+				        (unsigned long long)qs, (unsigned long long)qe);
 			}
-		}
-		if (!covered) {
-			fprintf(stderr,
-			        "ERROR: stage-2 DTB does NOT reserve stock no-map region '%s' [0x%llx..0x%llx)\n",
-			        g_required_reserved[i].name,
-			        (unsigned long long)qs, (unsigned long long)qe);
 			unprotected++;
 		}
 	}
 
 	if (unprotected == 0)
-		printf("  reserved: all %zu stock firmware/TZ regions protected in stage-2 DTB (%zu DTB entries, %zu merged spans)\n",
-		       n_req, nr, nm);
+		printf("  reserved: all %zu active stock firmware/TZ no-map regions protected in stage-2 DTB (%zu DTB entries, %zu no-map spans)\n",
+		       n_req, nr, nm_cnt);
 	return unprotected;
+}
+
+/*
+ * Verify that the dynamically allocated Stage-1 trace page does NOT overlap
+ * ANY active reserved region in the Stage-2 DTB (/reserved-memory or
+ * /memreserve/, regardless of no-map/reusable). Adding /memreserve/ on top of
+ * a Stage-2 firmware/remoteproc region (e.g. q6_region/wcss) does not stop
+ * firmware DMA from overwriting the trace page.
+ */
+static int verify_trace_not_reserved(const uint8_t *dtb, size_t len,
+                                     uint64_t trace_pa, uint64_t trace_size)
+{
+	static uint64_t rs[256], rsz[256];
+	static uint32_t rfl[256];
+	size_t nr = 0, i;
+	uint64_t trace_end = trace_pa + trace_size;
+
+	if (trace_size == 0 || trace_end < trace_pa) {
+		fprintf(stderr, "ERROR: invalid trace range [0x%llx..+0x%llx)\n",
+		        (unsigned long long)trace_pa, (unsigned long long)trace_size);
+		return -EINVAL;
+	}
+	if (fdt_collect_reserved_ex(dtb, len, rs, rsz, rfl, 256, &nr) != 0) {
+		fprintf(stderr, "ERROR: could not parse reserved regions from stage-2 DTB for trace conflict check\n");
+		return -EINVAL;
+	}
+	for (i = 0; i < nr; i++) {
+		uint64_t r_start = rs[i];
+		uint64_t r_end = rs[i] + rsz[i];
+		if (r_end < r_start)
+			r_end = UINT64_MAX;
+		if (trace_pa < r_end && trace_end > r_start) {
+			fprintf(stderr,
+			        "ERROR: owned trace PA [0x%llx..0x%llx) overlaps stage-2 DTB reserved region [0x%llx..0x%llx) (flags=0x%x)\n",
+			        (unsigned long long)trace_pa, (unsigned long long)trace_end,
+			        (unsigned long long)r_start, (unsigned long long)r_end,
+			        rfl[i]);
+			return -EINVAL;
+		}
+	}
+	return 0;
 }
 
 static uint64_t lookup_kallsyms(const char *path, const char *sym_name)
@@ -357,14 +439,117 @@ static void reonline_secondary_cpus(void)
 	}
 }
 
+static int validate_dtb_layout(const char *label,
+                               uint64_t dtb_pa, uint64_t dtb_size,
+                               uint64_t kernel_load_pa, uint64_t kernel_mem_sz,
+                               int has_initrd, uint64_t initrd_pa, uint64_t initrd_len,
+                               const struct mem_range *ram, size_t n_ram,
+                               const struct mem_range *rsv, size_t n_rsv)
+{
+	if (validate_pa_range(label, dtb_pa, dtb_size, ram, n_ram, rsv, n_rsv) != 0)
+		return -EINVAL;
+	if (dtb_pa < kernel_load_pa + kernel_mem_sz && dtb_pa + dtb_size > kernel_load_pa) {
+		fprintf(stderr, "ERROR: %s [0x%llx..0x%llx) overlaps kernel+BSS [0x%llx..0x%llx)\n",
+		        label,
+		        (unsigned long long)dtb_pa, (unsigned long long)(dtb_pa + dtb_size),
+		        (unsigned long long)kernel_load_pa, (unsigned long long)(kernel_load_pa + kernel_mem_sz));
+		return -EINVAL;
+	}
+	if (has_initrd && initrd_pa < dtb_pa + dtb_size && initrd_pa + initrd_len > dtb_pa) {
+		fprintf(stderr, "ERROR: %s [0x%llx..0x%llx) overlaps initrd [0x%llx..0x%llx)\n",
+		        label,
+		        (unsigned long long)dtb_pa, (unsigned long long)(dtb_pa + dtb_size),
+		        (unsigned long long)initrd_pa, (unsigned long long)(initrd_pa + initrd_len));
+		return -EINVAL;
+	}
+	return 0;
+}
+
+static uint64_t generate_attempt_id(void)
+{
+	uint64_t id = 0;
+	int fd = open("/dev/urandom", O_RDONLY);
+	if (fd >= 0) {
+		ssize_t n = read(fd, &id, sizeof(id));
+		close(fd);
+		if (n == (ssize_t)sizeof(id) && id != 0ULL)
+			return id;
+	}
+	{
+		struct timespec ts_rt = {0, 0}, ts_mono = {0, 0};
+		clock_gettime(CLOCK_REALTIME, &ts_rt);
+		clock_gettime(CLOCK_MONOTONIC, &ts_mono);
+		id = ((uint64_t)ts_rt.tv_sec << 32) ^ (uint64_t)ts_rt.tv_nsec ^
+		     ((uint64_t)ts_mono.tv_nsec << 16) ^
+		     ((uint64_t)getpid() * 0x9e3779b97f4a7c15ULL);
+		if (id == 0ULL)
+			id = 1ULL;
+	}
+	return id;
+}
+
+static int write_text_file_synced(const char *path, const char *text)
+{
+	int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+	size_t len = strlen(text);
+	size_t off = 0;
+	const char *slash;
+
+	if (fd < 0)
+		return -errno;
+	while (off < len) {
+		ssize_t w = write(fd, text + off, len - off);
+		if (w < 0) {
+			if (errno == EINTR) continue;
+			int err = -errno;
+			close(fd);
+			return err;
+		}
+		off += (size_t)w;
+	}
+	if (fsync(fd) != 0) {
+		int err = -errno;
+		close(fd);
+		return err;
+	}
+	if (close(fd) != 0)
+		return -errno;
+
+	/* Sync parent directory entry so a newly created metadata file survives warm reset. */
+	slash = strrchr(path, '/');
+	if (slash) {
+		char dir_buf[512];
+		size_t dlen = (slash == path) ? 1 : (size_t)(slash - path);
+		if (dlen < sizeof(dir_buf)) {
+			int dfd;
+			memcpy(dir_buf, path, dlen);
+			dir_buf[dlen] = '\0';
+			dfd = open(dir_buf, O_RDONLY | O_DIRECTORY);
+			if (dfd >= 0) {
+				if (fsync(dfd) != 0 && errno != EINVAL && errno != EROFS && errno != EBADF) {
+					int err = -errno;
+					close(dfd);
+					return err;
+				}
+				close(dfd);
+			}
+		}
+	}
+	return 0;
+}
+
 /*
  * WDT bite canary: prove that a KPSS WDT bite with the stock kernel wedged
  * (IRQs masked, one CPU, nobody petting) resets the board back into STOCK and
- * not into Qualcomm download/crashdump mode. On success this never returns.
+ * not into Qualcomm download/crashdump mode. Pre-allocates an owned 4 KiB trace
+ * page via RD08_KEXEC_IOC_ALLOC_TRACE (never writes unowned stock RAM) and
+ * records its PA + stamp to canary_file before arming. On success this never
+ * returns. Exit codes: 4 = armed & timed out (no bite), 5 = failed before arming.
  */
-static int run_wdt_canary(int sec)
+static int run_wdt_canary(int sec, const char *canary_file)
 {
 	struct rd08_kexec_wdt_canary req;
+	uint64_t trace_pa = 0;
 	int fd, rc, err;
 
 	if (sec < (int)RD08_WDT_CANARY_MIN_SEC || sec > (int)RD08_WDT_CANARY_MAX_SEC) {
@@ -375,7 +560,17 @@ static int run_wdt_canary(int sec)
 	fd = open("/dev/rd08_kexec", O_RDWR);
 	if (fd < 0) {
 		perror("open(/dev/rd08_kexec)");
-		return 1;
+		return 5;
+	}
+	if (ioctl(fd, RD08_KEXEC_IOC_RESET, 0) != 0) {
+		perror("RD08_KEXEC_IOC_RESET");
+		close(fd);
+		return 5;
+	}
+	if (ioctl(fd, RD08_KEXEC_IOC_ALLOC_TRACE, &trace_pa) != 0 || trace_pa == 0) {
+		perror("RD08_KEXEC_IOC_ALLOC_TRACE");
+		close(fd);
+		return 5;
 	}
 
 	memset(&req, 0, sizeof(req));
@@ -383,9 +578,20 @@ static int run_wdt_canary(int sec)
 	req.bite_sec = (uint32_t)sec;
 	req.stamp = (uint64_t)time(NULL);
 
-	printf("WDT-CANARY: stamp=%llu bite=%ds: offlining CPU1-7; the module then masks IRQs and stops petting.\n",
-	       (unsigned long long)req.stamp, sec);
-	printf("WDT-CANARY: EXPECTED: reset within ~%ds, then STOCK boots by itself. If the board does not\n"
+	if (canary_file) {
+		char meta[128];
+		snprintf(meta, sizeof(meta), "trace_pa=0x%llx stamp=%llu\n",
+		         (unsigned long long)trace_pa, (unsigned long long)req.stamp);
+		if (write_text_file_synced(canary_file, meta) != 0) {
+			perror("write(--canary-file)");
+			close(fd);
+			return 5;
+		}
+	}
+
+	printf("WDT-CANARY: owned_trace_pa=0x%llx stamp=%llu bite=%ds: offlining CPU1-7; the module then masks IRQs and arms KPSS WDT.\n",
+	       (unsigned long long)trace_pa, (unsigned long long)req.stamp, sec);
+	printf("WDT-CANARY: EXPECTED: warm reset within ~%ds, then STOCK boots by itself. If the board does not\n"
 	       "            come back, it is stuck in download/crashdump mode -> power-cycle it and do NOT boot-once.\n", sec);
 	fflush(stdout);
 	sync();
@@ -393,7 +599,7 @@ static int run_wdt_canary(int sec)
 	if (ensure_single_cpu0() != 0) {
 		reonline_secondary_cpus();
 		close(fd);
-		return 1;
+		return 5;
 	}
 	rc = ioctl(fd, RD08_KEXEC_IOC_WDT_CANARY, &req);
 	err = errno;
@@ -402,7 +608,7 @@ static int run_wdt_canary(int sec)
 
 	if (rc == 0) {
 		fprintf(stderr, "WDT-CANARY ERROR: ioctl returned success without a reset\n");
-		return 1;
+		return 5;
 	}
 	if (err == ETIMEDOUT) {
 		fprintf(stderr, "WDT-CANARY FAILED: no WDT bite within %us -- the HW WDT rollback net is NOT effective.\n"
@@ -410,8 +616,8 @@ static int run_wdt_canary(int sec)
 		        (unsigned)sec + RD08_WDT_CANARY_GRACE_SEC);
 		return 4;
 	}
-	fprintf(stderr, "WDT-CANARY ERROR: ioctl failed: %s\n", strerror(err));
-	return 1;
+	fprintf(stderr, "WDT-CANARY ERROR (pre-arm): ioctl failed: %s\n", strerror(err));
+	return 5;
 }
 
 static int arm_watchdog_fd(int wdt_sec)
@@ -459,7 +665,11 @@ static void usage(const char *argv0)
 		"  --kmod-dry-run           Exercise /dev/rd08_kexec staging & idmap without jumping\n"
 		"  --exec                   Load into /dev/rd08_kexec and boot\n"
 		"  --wdt-canary <sec>       DIAGNOSTIC: wedge stock with IRQs masked and let the HW WDT bite\n"
-		"                           (proves a bite returns to stock, not download mode; resets the board)\n",
+		"                           (proves a bite returns to stock, not download mode; resets the board)\n"
+		"  --canary-file <path>     Record owned trace_pa + stamp here before arming --wdt-canary\n"
+		"  --trace-pa-file <path>   Record module-owned flight-recorder PA + attempt_id here before --exec\n"
+		"  --allow-trace-file-fail  Proceed with --exec even if persisting --trace-pa-file fails\n"
+		"  --check-trace-pa <hex>   Validate a candidate trace PA against RAM & stage-2 DTB reserved regions\n",
 		argv0, (unsigned long long)RD08_DEFAULT_ENTRY_PA);
 }
 
@@ -470,11 +680,13 @@ int main(int argc, char **argv)
 	                      "panic=5 oops=panic pstore.compress=none watchdog.open_timeout=120";
 	const char *iomem_path = "/proc/iomem";
 	const char *kallsyms_path = "/proc/kallsyms";
+	const char *canary_file = NULL;
+	const char *trace_pa_file = NULL;
 	uint64_t entry_base_pa = RD08_DEFAULT_ENTRY_PA;
-	uint64_t dtb_pa = 0, initrd_pa = 0;
+	uint64_t dtb_pa = 0, initrd_pa = 0, check_trace_pa = 0;
 	int wdt_sec = 30;
 	int do_dry_run = 0, do_kmod_dry_run = 0, do_exec = 0, do_check_reserved = 0;
-	int skip_dev_shut = 0, skip_syscore = 0;
+	int skip_dev_shut = 0, skip_syscore = 0, allow_trace_file_fail = 0;
 	int wdt_canary_sec = 0;
 	int i;
 
@@ -505,6 +717,10 @@ int main(int argc, char **argv)
 		else if (strcmp(argv[i], "--kmod-dry-run") == 0) do_kmod_dry_run = 1;
 		else if (strcmp(argv[i], "--exec") == 0) do_exec = 1;
 		else if (strcmp(argv[i], "--wdt-canary") == 0 && i + 1 < argc) wdt_canary_sec = atoi(argv[++i]);
+		else if (strcmp(argv[i], "--canary-file") == 0 && i + 1 < argc) canary_file = argv[++i];
+		else if (strcmp(argv[i], "--trace-pa-file") == 0 && i + 1 < argc) trace_pa_file = argv[++i];
+		else if (strcmp(argv[i], "--allow-trace-file-fail") == 0) allow_trace_file_fail = 1;
+		else if (strcmp(argv[i], "--check-trace-pa") == 0 && i + 1 < argc) check_trace_pa = strtoull(argv[++i], NULL, 0);
 		else {
 			usage(argv[0]);
 			return 2;
@@ -516,7 +732,7 @@ int main(int argc, char **argv)
 			fprintf(stderr, "ERROR: --wdt-canary cannot be combined with other modes\n");
 			return 2;
 		}
-		return run_wdt_canary(wdt_canary_sec);
+		return run_wdt_canary(wdt_canary_sec, canary_file);
 	}
 
 	if (!kernel_path || !dtb_path ||
@@ -576,7 +792,9 @@ int main(int argc, char **argv)
 			fprintf(stderr, "ERROR: invalid or corrupt DTB '%s'\n", dtb_path);
 			return 1;
 		}
-		initrd_pa = ALIGN_UP(dtb_pa + tmp_len, 0x10000ULL);
+		/* +RD08_DTB_TRACE_SLACK: the trace /memreserve/ entry added after
+		 * SET_BOOT grows the DTB; keep the auto-placed initrd clear of it. */
+		initrd_pa = ALIGN_UP(dtb_pa + tmp_len + RD08_DTB_TRACE_SLACK, 0x10000ULL);
 		free(tmp_dtb);
 	}
 	/* The module refuses a misaligned segment (8-byte copies run with the MMU off) */
@@ -593,31 +811,30 @@ int main(int argc, char **argv)
 		return 1;
 	}
 
-	if (initrd_buf && initrd_pa < dtb_pa + patched_dtb_len && initrd_pa + initrd_len > dtb_pa) {
-		fprintf(stderr, "ERROR: patched DTB overlaps initrd\n");
-		return 1;
-	}
-
 	if (parse_iomem(iomem_path, ram, &n_ram, rsv, &n_rsv, 64) != 0) {
 		fprintf(stderr, "ERROR: failed to parse iomem '%s'\n", iomem_path);
 		return 1;
 	}
 
-	if (validate_pa_range("kernel", kernel_load_pa, kernel_mem_sz, ram, n_ram, rsv, n_rsv) != 0 ||
-	    validate_pa_range("dtb", dtb_pa, patched_dtb_len, ram, n_ram, rsv, n_rsv) != 0)
+	if (validate_pa_range("kernel", kernel_load_pa, kernel_mem_sz, ram, n_ram, rsv, n_rsv) != 0)
+		return 1;
+
+	/*
+	 * Validate DTB including the +RD08_DTB_TRACE_SLACK headroom reserved for
+	 * adding the owned trace page's /memreserve/ after SET_BOOT (and re-run
+	 * the same full check on the actual expanded DTB length below).
+	 */
+	if (validate_dtb_layout("dtb(+trace-slack)", dtb_pa,
+	                        (uint64_t)patched_dtb_len + RD08_DTB_TRACE_SLACK,
+	                        kernel_load_pa, kernel_mem_sz,
+	                        initrd_buf != NULL, initrd_pa, (uint64_t)initrd_len,
+	                        ram, n_ram, rsv, n_rsv) != 0)
 		return 1;
 
 	if (initrd_buf &&
 	    validate_pa_range("initrd", initrd_pa, initrd_len, ram, n_ram, rsv, n_rsv) != 0)
 		return 1;
 
-	/* Check pairwise segment overlap against kernel BSS */
-	if (dtb_pa < kernel_load_pa + kernel_mem_sz && dtb_pa + patched_dtb_len > kernel_load_pa) {
-		fprintf(stderr, "ERROR: DTB [0x%llx..0x%llx) overlaps kernel+BSS [0x%llx..0x%llx)\n",
-		        (unsigned long long)dtb_pa, (unsigned long long)(dtb_pa + patched_dtb_len),
-		        (unsigned long long)kernel_load_pa, (unsigned long long)(kernel_load_pa + kernel_mem_sz));
-		return 1;
-	}
 	if (initrd_buf &&
 	    initrd_pa < kernel_load_pa + kernel_mem_sz && initrd_pa + initrd_len > kernel_load_pa) {
 		fprintf(stderr, "ERROR: initrd overlaps kernel+BSS\n");
@@ -640,9 +857,24 @@ int main(int argc, char **argv)
 			return 1;
 		}
 		if (do_check_reserved && !do_exec && !do_kmod_dry_run) {
+			if (check_trace_pa != 0ULL) {
+				if (validate_pa_range("trace", check_trace_pa, RD08_TRACE_SIZE, ram, n_ram, rsv, n_rsv) != 0 ||
+				    verify_trace_not_reserved(dtb_buf, dtb_len, check_trace_pa, RD08_TRACE_SIZE) != 0) {
+					free(kern_buf); free(dtb_buf); free(initrd_buf); free(patched_dtb);
+					return 1;
+				}
+			}
 			printf("CHECK-RESERVED PASSED.\n");
 			free(kern_buf); free(dtb_buf); free(initrd_buf); free(patched_dtb);
 			return 0;
+		}
+	}
+
+	if (check_trace_pa != 0ULL) {
+		if (validate_pa_range("trace", check_trace_pa, RD08_TRACE_SIZE, ram, n_ram, rsv, n_rsv) != 0 ||
+		    verify_trace_not_reserved(dtb_buf, dtb_len, check_trace_pa, RD08_TRACE_SIZE) != 0) {
+			free(kern_buf); free(dtb_buf); free(initrd_buf); free(patched_dtb);
+			return 1;
 		}
 	}
 
@@ -656,7 +888,9 @@ int main(int argc, char **argv)
 	syms.iounmap = lookup_kallsyms(kallsyms_path, "iounmap");
 
 	window_start = kernel_load_pa;
-	window_end = dtb_pa + patched_dtb_len;
+	/* Slack for the trace /memreserve/ entry (patched in after SET_BOOT,
+	 * once the module has picked the owned page). */
+	window_end = dtb_pa + patched_dtb_len + RD08_DTB_TRACE_SLACK;
 	if (initrd_buf && initrd_pa + initrd_len > window_end)
 		window_end = initrd_pa + initrd_len;
 	if (kernel_load_pa + kernel_mem_sz > window_end)
@@ -718,12 +952,15 @@ int main(int argc, char **argv)
 			return 1;
 		}
 
+		uint64_t attempt_id = generate_attempt_id();
+
 		memset(&boot, 0, sizeof(boot));
 		boot.entry_pa = kernel_load_pa;
 		boot.dtb_pa = dtb_pa;
 		boot.range_start = window_start;
 		boot.range_end = window_end;
 		boot.wdt_timeout_sec = (uint32_t)wdt_sec;
+		boot.attempt_id = attempt_id;
 		if (skip_dev_shut) boot.flags |= RD08_BOOT_FLAG_SKIP_DEV_SHUTDOWN;
 		if (skip_syscore)  boot.flags |= RD08_BOOT_FLAG_SKIP_SYSCORE;
 		if (wdt_sec > 0 && do_exec) boot.flags |= RD08_BOOT_FLAG_PING_WDT;
@@ -732,7 +969,111 @@ int main(int argc, char **argv)
 		if (ioctl(kfd, RD08_KEXEC_IOC_SET_BOOT, &boot) != 0) {
 			perror("RD08_KEXEC_IOC_SET_BOOT");
 			close(kfd);
+			if (do_exec) reonline_secondary_cpus();
 			return 1;
+		}
+
+		/*
+		 * Retrieve the module-owned 4 KiB flight-recorder PA allocated by
+		 * SET_BOOT, add it to Stage-2's /memreserve/ so Linux 6.18 never
+		 * overwrites it, re-run full address/overlap/reserved validation on
+		 * the expanded DTB, and persist trace_pa + attempt_id before jumping.
+		 */
+		memset(&kst, 0, sizeof(kst));
+		if (ioctl(kfd, RD08_KEXEC_IOC_STATUS, &kst) != 0 || kst.trace_pa == 0ULL) {
+			/* SET_BOOT always allocates the owned page; without it there is
+			 * nothing to /memreserve/ and no last_trace_pa to write. */
+			fprintf(stderr, "ERROR: module reported no owned trace page after SET_BOOT; "
+			        "refusing to continue without a reserved flight recorder\n");
+			ioctl(kfd, RD08_KEXEC_IOC_RESET, 0);
+			close(kfd);
+			if (do_exec) reonline_secondary_cpus();
+			return 1;
+		}
+		{
+			uint8_t *dtb_with_trace = NULL;
+			size_t dtb_with_trace_len = 0;
+
+			/*
+			 * Verify the module-owned trace PA lies in safe RAM, does not
+			 * overlap any stock /proc/iomem reserved region or stage-2
+			 * segment, AND does not overlap any existing Stage-2 DTB
+			 * /reserved-memory or /memreserve/ region (e.g. q6_region/wcss)
+			 * before adding our own /memreserve/ entry.
+			 */
+			if (validate_pa_range("trace", kst.trace_pa, RD08_TRACE_SIZE, ram, n_ram, rsv, n_rsv) != 0 ||
+			    verify_trace_not_reserved(dtb_buf, dtb_len, kst.trace_pa, RD08_TRACE_SIZE) != 0 ||
+			    (kst.trace_pa < kernel_load_pa + kernel_mem_sz && kst.trace_pa + RD08_TRACE_SIZE > kernel_load_pa) ||
+			    (kst.trace_pa < dtb_pa + patched_dtb_len + RD08_DTB_TRACE_SLACK && kst.trace_pa + RD08_TRACE_SIZE > dtb_pa) ||
+			    (initrd_buf && kst.trace_pa < initrd_pa + initrd_len && kst.trace_pa + RD08_TRACE_SIZE > initrd_pa)) {
+				fprintf(stderr,
+				        "ERROR: owned trace page 0x%llx conflicts with safe RAM, stage-2 DTB reserved regions, or staged segments\n",
+				        (unsigned long long)kst.trace_pa);
+				ioctl(kfd, RD08_KEXEC_IOC_RESET, 0);
+				close(kfd);
+				if (do_exec) reonline_secondary_cpus();
+				return 1;
+			}
+
+			if (fdt_patch_chosen_ex(dtb_buf, dtb_len, cmdline,
+			                        initrd_buf ? initrd_pa : 0ULL,
+			                        initrd_buf ? (initrd_pa + initrd_len) : 0ULL,
+			                        kst.trace_pa, RD08_TRACE_SIZE,
+			                        &dtb_with_trace, &dtb_with_trace_len) != 0) {
+				fprintf(stderr, "ERROR: could not add owned trace page 0x%llx to stage-2 DTB /memreserve/\n",
+				        (unsigned long long)kst.trace_pa);
+				ioctl(kfd, RD08_KEXEC_IOC_RESET, 0);
+				close(kfd);
+				if (do_exec) reonline_secondary_cpus();
+				return 1;
+			}
+			if (validate_dtb_layout("dtb+trace", dtb_pa, (uint64_t)dtb_with_trace_len,
+			                        kernel_load_pa, kernel_mem_sz,
+			                        initrd_buf != NULL, initrd_pa, (uint64_t)initrd_len,
+			                        ram, n_ram, rsv, n_rsv) != 0 ||
+			    dtb_pa + dtb_with_trace_len > window_end ||
+			    ((do_exec || do_check_reserved) &&
+			     verify_stage2_reserved(dtb_with_trace, dtb_with_trace_len) != 0)) {
+				fprintf(stderr,
+				        "ERROR: expanded DTB with trace /memreserve/ (%zu bytes @ 0x%llx) failed post-expansion validation (window_end=0x%llx)\n",
+				        dtb_with_trace_len, (unsigned long long)dtb_pa,
+				        (unsigned long long)window_end);
+				free(dtb_with_trace);
+				ioctl(kfd, RD08_KEXEC_IOC_RESET, 0);
+				close(kfd);
+				if (do_exec) reonline_secondary_cpus();
+				return 1;
+			}
+
+			free(patched_dtb);
+			patched_dtb = dtb_with_trace;
+			patched_dtb_len = dtb_with_trace_len;
+			printf("  trace  : module-owned PA 0x%llx attempt_id=0x%016llx (4 KiB, added to /memreserve/)\n",
+			       (unsigned long long)kst.trace_pa, (unsigned long long)attempt_id);
+
+			if (trace_pa_file) {
+				char buf[128];
+				int wrc;
+				snprintf(buf, sizeof(buf), "trace_pa=0x%llx attempt_id=0x%016llx\n",
+				         (unsigned long long)kst.trace_pa,
+				         (unsigned long long)attempt_id);
+				wrc = write_text_file_synced(trace_pa_file, buf);
+				if (wrc != 0) {
+					if (allow_trace_file_fail) {
+						fprintf(stderr,
+						        "WARN: failed to persist --trace-pa-file '%s': %s (continuing due to --allow-trace-file-fail)\n",
+						        trace_pa_file, strerror(-wrc));
+					} else {
+						fprintf(stderr,
+						        "ERROR: failed to persist --trace-pa-file '%s': %s (refusing EXEC; pass --allow-trace-file-fail to override)\n",
+						        trace_pa_file, strerror(-wrc));
+						ioctl(kfd, RD08_KEXEC_IOC_RESET, 0);
+						close(kfd);
+						if (do_exec) reonline_secondary_cpus();
+						return 1;
+					}
+				}
+			}
 		}
 
 		memset(&seg, 0, sizeof(seg));

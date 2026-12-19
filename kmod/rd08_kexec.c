@@ -59,6 +59,13 @@ static struct {
 	void *reject_pages;
 
 	/*
+	 * Owned 4 KiB flight-recorder page allocated via alloc_safe_page() and
+	 * freed on RESET / unload. Never write to unowned fixed-address stock RAM.
+	 */
+	void *trace_va;
+	uint64_t trace_pa;
+
+	/*
 	 * Set when ADD_SEGMENT fails after it already appended copy entries for
 	 * part of a segment. The copy table then describes bytes that no recorded
 	 * segment owns (no overlap check covers them), so EXEC / further
@@ -67,17 +74,16 @@ static struct {
 	int poisoned;
 } g_kexec;
 
-/* Optional data symbols resolved once at init (not part of the SET_SYMS ABI). */
-static uint64_t g_sym_kexec_in_progress;  /* bool: makes stock pci_device_shutdown clear PCIe bus-master */
-static uint64_t g_sym_cpu_online_mask;    /* struct cpumask *: sanity-check only CPU0 is online */
+/* Optional data symbol (only exists if CONFIG_KEXEC_CORE=y && CONFIG_KALLSYMS_ALL=y). */
+static uint64_t g_sym_kexec_in_progress;
 
 /*
- * Exclusive-open latch. Staging state (g_kexec) has no lock, so a second
- * opener running mutating ioctls concurrently could corrupt it. __sync_*
- * are gcc builtins (atomic swap/release, no external kernel symbol), so this
- * stays within the freestanding ABI.
+ * Exclusive-open and ioctl serialization latches. g_kexec staging state has no
+ * kernel mutex (freestanding ABI); g_open_latch blocks a second opener, and
+ * g_ioctl_latch serializes concurrent ioctls on the same fd (e.g. dup()/threads).
  */
 static volatile int g_open_latch;
+static volatile int g_ioctl_latch;
 
 extern const uint8_t rd08_arm64_trampoline_start[];
 extern const uint8_t rd08_arm64_trampoline_end[];
@@ -153,18 +159,19 @@ static int is_safe_dst_range(uint64_t pa, uint64_t size)
 		return 0;
 	if (ranges_overlap(pa, end, RD08_RAMOOPS_ADDR, RD08_TRACE_PHYS_ADDR + RD08_TRACE_SIZE))
 		return 0;
-	if (ranges_overlap(pa, end, RD08_TRACE_LOW_PHYS_ADDR, RD08_TRACE_LOW_PHYS_ADDR + RD08_TRACE_SIZE))
-		return 0;
 	return 1;
 }
 
 /*
  * Allocate a 4KB kernel page whose hardware-translated physical address does NOT
- * fall into [avoid_start, avoid_end), ramoops, or kexec Flight Recorder trace page.
- * Rejected pages are held temporarily to defeat PCP LIFO reuse and freed once
- * a valid page is obtained.
+ * fall into [avoid_start, avoid_end), ramoops, or legacy diagnostic trace page.
+ * When max_pa > min_pa, the returned PA is also constrained to [min_pa, max_pa).
+ * Rejected pages are held persistently until kexec_reset_state() to defeat PCP
+ * LIFO reuse.
  */
-static void *alloc_safe_page(uint64_t avoid_start, uint64_t avoid_end, uint64_t *out_pa)
+static void *alloc_safe_page_bounded(uint64_t min_pa, uint64_t max_pa,
+                                     uint64_t avoid_start, uint64_t avoid_end,
+                                     uint64_t *out_pa)
 {
 	void *chosen = NULL;
 	uint64_t pa = 0;
@@ -176,8 +183,8 @@ static void *alloc_safe_page(uint64_t avoid_start, uint64_t avoid_end, uint64_t 
 			break;
 		pa = arm64_va_to_pa_hw(pg);
 		if (pa != 0 &&
+		    !(max_pa > min_pa && (pa < min_pa || (pa + PAGE_SIZE) > max_pa)) &&
 		    !ranges_overlap(pa, pa + PAGE_SIZE, RD08_RAMOOPS_ADDR, RD08_TRACE_PHYS_ADDR + RD08_TRACE_SIZE) &&
-		    !ranges_overlap(pa, pa + PAGE_SIZE, RD08_TRACE_LOW_PHYS_ADDR, RD08_TRACE_LOW_PHYS_ADDR + RD08_TRACE_SIZE) &&
 		    !(avoid_end > avoid_start && ranges_overlap(pa, pa + PAGE_SIZE, avoid_start, avoid_end))) {
 			chosen = pg;
 			break;
@@ -196,6 +203,11 @@ static void *alloc_safe_page(uint64_t avoid_start, uint64_t avoid_end, uint64_t 
 	if (chosen && out_pa)
 		*out_pa = pa;
 	return chosen;
+}
+
+static void *alloc_safe_page(uint64_t avoid_start, uint64_t avoid_end, uint64_t *out_pa)
+{
+	return alloc_safe_page_bounded(0ULL, 0ULL, avoid_start, avoid_end, out_pa);
 }
 
 static void free_reject_pages(void)
@@ -239,6 +251,11 @@ static void kexec_reset_state(void)
 	free_alloc_list(&g_kexec.payload_pages);
 	free_alloc_list(&g_kexec.table_pages);
 	free_reject_pages();
+	if (g_kexec.trace_va) {
+		free_pages((unsigned long)(uintptr_t)g_kexec.trace_va, 0);
+		g_kexec.trace_va = NULL;
+		g_kexec.trace_pa = 0;
+	}
 	g_kexec.nr_segments = 0;
 	g_kexec.nr_pages = 0;
 	g_kexec.min_dst_pa = 0;
@@ -250,6 +267,67 @@ static void kexec_reset_state(void)
 	g_kexec.table_head_pa = 0;
 	memset(&g_kexec.segments, 0, sizeof(g_kexec.segments));
 	memset(&g_kexec.boot, 0, sizeof(g_kexec.boot));
+}
+
+static int ensure_owned_trace_page(uint64_t avoid_start, uint64_t avoid_end)
+{
+	void *best_pg = NULL;
+	uint64_t best_pa = 0;
+	void *extra_list = NULL;
+	int i;
+
+	if (g_kexec.trace_va &&
+	    g_kexec.trace_pa >= RD08_SAFE_RAM_START &&
+	    (g_kexec.trace_pa + PAGE_SIZE) <= RD08_SAFE_RAM_END &&
+	    !(avoid_end > avoid_start &&
+	      ranges_overlap(g_kexec.trace_pa, g_kexec.trace_pa + PAGE_SIZE, avoid_start, avoid_end))) {
+		return 0;
+	}
+	if (g_kexec.trace_va) {
+		free_pages((unsigned long)(uintptr_t)g_kexec.trace_va, 0);
+		g_kexec.trace_va = NULL;
+		g_kexec.trace_pa = 0;
+	}
+
+	/*
+	 * Restrict the owned flight-recorder page to [RD08_SAFE_RAM_START,
+	 * RD08_SAFE_RAM_END) (0x56300000..0x7e000000) so it can NEVER land in
+	 * stock-5.4 RAM that overlaps Stage-2 firmware carveouts (e.g.
+	 * 0x4d300000..0x4d900000 inside Stage-2 q6_region/wcss) or ramoops.
+	 * Within that safe window, prefer the lowest PA (< 0x60000000) to
+	 * maximize survival past stock 5.4's top-down boot allocator.
+	 */
+	for (i = 0; i < 32; i++) {
+		uint64_t pa = 0;
+		void *pg = alloc_safe_page_bounded(RD08_SAFE_RAM_START, RD08_SAFE_RAM_END,
+		                                   avoid_start, avoid_end, &pa);
+		if (!pg)
+			break;
+		if (!best_pg || pa < best_pa) {
+			if (best_pg) {
+				*(void **)best_pg = extra_list;
+				extra_list = best_pg;
+			}
+			best_pg = pg;
+			best_pa = pa;
+		} else {
+			*(void **)pg = extra_list;
+			extra_list = pg;
+		}
+		if (best_pa < 0x60000000ULL)
+			break;
+	}
+	while (extra_list) {
+		void *next = *(void **)extra_list;
+		free_pages((unsigned long)(uintptr_t)extra_list, 0);
+		extra_list = next;
+	}
+	if (!best_pg)
+		return -ENOMEM;
+	memset(best_pg, 0, PAGE_SIZE);
+	g_kexec.trace_va = best_pg;
+	g_kexec.trace_pa = best_pa;
+	return 0;
 }
 
 static int append_copy_entry(uint64_t src_pa, uint64_t dst_pa, uint64_t len)
@@ -360,7 +438,7 @@ static int stage_segment(const struct rd08_kexec_segment *seg)
 		if (g_kexec.boot.range_end > g_kexec.max_dst_pa)
 			g_kexec.max_dst_pa = g_kexec.boot.range_end;
 	}
-	if (g_kexec.nr_segments == 0 || seg->dst_pa < g_kexec.min_dst_pa)
+	if (g_kexec.min_dst_pa == 0 || seg->dst_pa < g_kexec.min_dst_pa)
 		g_kexec.min_dst_pa = seg->dst_pa;
 	if (seg_end > g_kexec.max_dst_pa)
 		g_kexec.max_dst_pa = seg_end;
@@ -452,8 +530,8 @@ static uint32_t arm_kpss_watchdog_mapped(void *wdt_base, uint32_t en_val, uint32
 			sec = 10U;
 		if (sec > 30U)
 			sec = 30U;
-		bark_ticks = (sec - 1U) * 32768U;
-		bite_ticks = sec * 32768U;
+		bark_ticks = (sec - 1U) * 32000U;
+		bite_ticks = sec * 32000U;
 	}
 
 	en_val |= 1U;
@@ -480,7 +558,7 @@ static uint32_t arm_kpss_watchdog_mapped(void *wdt_base, uint32_t en_val, uint32
  * one would leave a hung 6.18 sitting for minutes. Out of range -> bite=0,
  * which makes arm_kpss_watchdog_mapped() use boot.wdt_timeout_sec instead.
  */
-#define RD08_WDT_TICKS_PER_SEC 32768U
+#define RD08_WDT_TICKS_PER_SEC 32000U
 #define RD08_WDT_SANE_MIN_SEC  10U
 #define RD08_WDT_SANE_MAX_SEC  32U
 
@@ -512,6 +590,56 @@ static void trace_update(struct rd08_kexec_trace *tr, uint32_t stage)
 	dsb_sy();
 }
 
+/*
+ * Clean+invalidate every data/unified cache level up to LoC by set/way: the
+ * same walk the trampoline runs with the MMU off. The WDT canary runs it once
+ * (IRQs masked, one CPU) so a platform whose EL2 traps DC CISW shows up as a
+ * canary failure here, where the kernel can still report it, instead of as a
+ * silent hang inside the trampoline. Data-safe with caches on: clean happens
+ * before invalidate.
+ */
+static void rd08_dcache_clean_inval_all_setway(void)
+{
+	__asm__ volatile(
+		"	mrs	x0, clidr_el1\n"
+		"	ubfx	x1, x0, #24, #3\n"
+		"	lsl	x1, x1, #1\n"
+		"	cbz	x1, 5f\n"
+		"	mov	x2, xzr\n"
+		"1:	add	x3, x2, x2, lsr #1\n"
+		"	lsr	x4, x0, x3\n"
+		"	and	x4, x4, #7\n"
+		"	cmp	x4, #2\n"
+		"	b.lt	4f\n"
+		"	msr	csselr_el1, x2\n"
+		"	isb\n"
+		"	mrs	x4, ccsidr_el1\n"
+		"	and	x5, x4, #7\n"
+		"	add	x5, x5, #4\n"
+		"	ubfx	x6, x4, #3, #10\n"
+		"	clz	w7, w6\n"
+		"	ubfx	x8, x4, #13, #15\n"
+		"	mov	x9, x6\n"
+		"2:	mov	x10, x8\n"
+		"3:	lsl	x11, x9, x7\n"
+		"	orr	x11, x11, x2\n"
+		"	lsl	x12, x10, x5\n"
+		"	orr	x11, x11, x12\n"
+		"	dc	cisw, x11\n"
+		"	subs	x10, x10, #1\n"
+		"	b.ge	3b\n"
+		"	subs	x9, x9, #1\n"
+		"	b.ge	2b\n"
+		"4:	add	x2, x2, #2\n"
+		"	cmp	x2, x1\n"
+		"	b.lt	1b\n"
+		"5:	msr	csselr_el1, xzr\n"
+		"	dsb	sy\n"
+		"	isb\n"
+		: : : "x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7", "x8",
+		      "x9", "x10", "x11", "x12", "cc", "memory");
+}
+
 static long handle_exec(void)
 {
 	uint64_t mpidr, tramp_size;
@@ -520,8 +648,9 @@ static long handle_exec(void)
 	uint64_t *pgd, *pmd;
 	uint64_t pgd_idx, pmd_idx, sect_base, sect_attr;
 	uint64_t tcr, sctlr;
-	uint64_t lin_off;
+	int is_dry_run = (g_kexec.boot.flags & RD08_BOOT_FLAG_DRY_RUN) != 0U;
 	struct rd08_kexec_trace *tr = NULL;
+	uint64_t trace_pa = 0;
 	struct rd08_alloc_node *n;
 	typedef void (*tramp_fn_t)(uint64_t copy_table_pa, uint64_t trace_pa, uint64_t entry_pa, uint64_t dtb_pa);
 
@@ -553,14 +682,12 @@ static long handle_exec(void)
 	}
 
 	/*
-	 * Self-check that every secondary CPU is offline. The loader offlines
-	 * CPU1-7 before EXEC, but do not rely on it alone: a live secondary core
-	 * keeps using the OLD TTBR1 page tables, takes interrupts, and may touch
-	 * a destination page mid-copy. __cpu_online_mask is a struct cpumask;
-	 * for <=64 CPUs the online set is bits[0].
+	 * Self-check that every secondary CPU is offline on a REAL EXEC only.
+	 * Zero-downtime kmod-dry-run intentionally leaves secondary CPUs online
+	 * and only pins itself to CPU0; it reports __cpu_online_mask below.
 	 */
-	if (g_sym_cpu_online_mask) {
-		uint64_t online = *(const volatile uint64_t *)(uintptr_t)g_sym_cpu_online_mask;
+	if (!is_dry_run) {
+		uint64_t online = (uint64_t)__cpu_online_mask;
 		if ((online & ~1ULL) != 0ULL) {
 			printk(KERN_ERR "rd08_kexec: refusing EXEC, secondary CPUs online (mask=0x%llx)\n",
 			       (unsigned long long)online);
@@ -603,6 +730,43 @@ static long handle_exec(void)
 			if (ranges_overlap(n->pa, n->pa + PAGE_SIZE, s0, s1)) {
 				printk(KERN_ERR "rd08_kexec: table page 0x%llx overlaps seg %u\n",
 				       (unsigned long long)n->pa, i);
+				return -EFAULT;
+			}
+		}
+	}
+
+	/*
+	 * The owned trace page was allocated at SET_BOOT and the loader has
+	 * already put its PA into the stage-2 /memreserve/ and onto disk, so it
+	 * must not move now. Refuse (before allocating anything) if it collides
+	 * with the boot window or a segment.
+	 */
+	if (!g_kexec.trace_va || !g_kexec.trace_pa) {
+		printk(KERN_ERR "rd08_kexec: no owned trace page (SET_BOOT allocates it)\n");
+		return -EINVAL;
+	}
+	if (g_kexec.trace_pa < RD08_SAFE_RAM_START ||
+	    (g_kexec.trace_pa + PAGE_SIZE) > RD08_SAFE_RAM_END) {
+		printk(KERN_ERR "rd08_kexec: trace page 0x%llx outside safe RAM [0x%llx..0x%llx)\n",
+		       (unsigned long long)g_kexec.trace_pa,
+		       (unsigned long long)RD08_SAFE_RAM_START,
+		       (unsigned long long)RD08_SAFE_RAM_END);
+		return -EINVAL;
+	}
+	if (ranges_overlap(g_kexec.trace_pa, g_kexec.trace_pa + PAGE_SIZE,
+	                   g_kexec.boot.range_start, g_kexec.boot.range_end)) {
+		printk(KERN_ERR "rd08_kexec: trace page 0x%llx inside boot window; RESET and reload\n",
+		       (unsigned long long)g_kexec.trace_pa);
+		return -EBUSY;
+	}
+	{
+		uint32_t i;
+		for (i = 0; i < g_kexec.nr_segments; i++) {
+			uint64_t s0 = g_kexec.segments[i].dst_pa;
+			uint64_t s1 = s0 + g_kexec.segments[i].size;
+			if (ranges_overlap(g_kexec.trace_pa, g_kexec.trace_pa + PAGE_SIZE, s0, s1)) {
+				printk(KERN_ERR "rd08_kexec: trace page 0x%llx overlaps seg %u\n",
+				       (unsigned long long)g_kexec.trace_pa, i);
 				return -EFAULT;
 			}
 		}
@@ -655,8 +819,7 @@ static long handle_exec(void)
 	       (unsigned long long)pgd_pa,
 	       g_kexec.nr_pages);
 
-	if (g_kexec.boot.flags & RD08_BOOT_FLAG_DRY_RUN) {
-		int trace_ok;
+	if (is_dry_run) {
 		uint32_t en = 0, sts = 0, bark = 0, bite = 0;
 
 		wdt_base = map_kpss_watchdog();
@@ -670,28 +833,10 @@ static long handle_exec(void)
 			       (unsigned long long)g_kexec.syms.__ioremap);
 		}
 
-		/*
-		 * Data symbols resolve only with CONFIG_KALLSYMS_ALL (and
-		 * kexec_in_progress only with CONFIG_KEXEC_CORE). 0 = that safety
-		 * step is silently skipped on a real EXEC, so make it visible here.
-		 */
-		if (g_sym_kexec_in_progress)
-			printk(KERN_INFO "rd08_kexec: dry-run sym kexec_in_progress=0x%llx (cur=%u) -> PCIe bus-master clear ACTIVE\n",
-			       (unsigned long long)g_sym_kexec_in_progress,
-			       (unsigned int)*(const volatile uint8_t *)(uintptr_t)g_sym_kexec_in_progress);
-		else
-			printk(KERN_WARNING "rd08_kexec: dry-run sym kexec_in_progress NOT resolved -> stock pci shutdown will NOT clear bus-master (quiesce must remove PCIe endpoints)\n");
-		if (g_sym_cpu_online_mask)
-			printk(KERN_INFO "rd08_kexec: dry-run sym __cpu_online_mask=0x%llx (online=0x%llx)\n",
-			       (unsigned long long)g_sym_cpu_online_mask,
-			       (unsigned long long)*(const volatile uint64_t *)(uintptr_t)g_sym_cpu_online_mask);
-		else
-			printk(KERN_WARNING "rd08_kexec: dry-run sym __cpu_online_mask NOT resolved -> in-module secondary-CPU check skipped\n");
-
-		lin_off = (uint64_t)(uintptr_t)tramp_va - tramp_pa;
-		trace_ok = (arm64_va_to_pa_hw((const void *)(uintptr_t)(RD08_TRACE_LOW_PHYS_ADDR + lin_off)) == RD08_TRACE_LOW_PHYS_ADDR);
-		printk(KERN_INFO "rd08_kexec: dry-run flight-recorder linear-map check pa=0x%llx ok=%d\n",
-		       (unsigned long long)RD08_TRACE_LOW_PHYS_ADDR, trace_ok);
+		printk(KERN_INFO "rd08_kexec: dry-run cpu_online_mask=0x%lx kexec_in_progress=0x%llx owned_trace_pa=0x%llx\n",
+		       (unsigned long)__cpu_online_mask,
+		       (unsigned long long)g_sym_kexec_in_progress,
+		       (unsigned long long)g_kexec.trace_pa);
 		free_pages((unsigned long)(uintptr_t)tramp_va, 0);
 		free_pages((unsigned long)(uintptr_t)pgd_va, 0);
 		free_pages((unsigned long)(uintptr_t)pmd_va, 0);
@@ -730,14 +875,10 @@ static long handle_exec(void)
 		}
 	}
 
-	/* Map low-RAM Flight Recorder (below entry_pa) via linear offset validated against hardware AT S1E1R */
-	lin_off = (uint64_t)(uintptr_t)tramp_va - tramp_pa;
-	tr = (struct rd08_kexec_trace *)(uintptr_t)(RD08_TRACE_LOW_PHYS_ADDR + lin_off);
-	if (arm64_va_to_pa_hw(tr) != RD08_TRACE_LOW_PHYS_ADDR) {
-		printk(KERN_WARNING "rd08_kexec: linear map mismatch for trace PA 0x%llx; flight recorder disabled\n",
-		       (unsigned long long)RD08_TRACE_LOW_PHYS_ADDR);
-		tr = NULL;
-	} else {
+	/* Use the module-owned flight-recorder page (never write unowned stock RAM) */
+	tr = (struct rd08_kexec_trace *)g_kexec.trace_va;
+	trace_pa = g_kexec.trace_pa;
+	if (tr && trace_pa) {
 		memset(tr, 0, sizeof(*tr));
 		tr->magic = RD08_TRACE_MAGIC;
 		tr->nr_pages = g_kexec.nr_pages;
@@ -748,6 +889,10 @@ static long handle_exec(void)
 		tr->pgd_pa = pgd_pa;
 		tr->sctlr_el1 = arm64_read_sctlr_el1();
 		tr->tcr_el1 = arm64_read_tcr_el1();
+		/* Store the unique per-EXEC attempt_id (NOT trace_pa, which the
+		 * buddy allocator can reuse across attempts) so dump-log can
+		 * reliably distinguish this attempt from stale RAM contents. */
+		tr->canary_ts = g_kexec.boot.attempt_id;
 		trace_update(tr, RD08_STAGE_EXEC_ENTER);
 	}
 
@@ -818,7 +963,7 @@ static long handle_exec(void)
 
 	((tramp_fn_t)(uintptr_t)tramp_pa)(
 		g_kexec.table_head_pa,
-		tr ? RD08_TRACE_LOW_PHYS_ADDR : 0ULL,
+		(tr && trace_pa) ? trace_pa : 0ULL,
 		g_kexec.boot.entry_pa,
 		g_kexec.boot.dtb_pa);
 
@@ -832,15 +977,17 @@ static int handle_read_diag(const struct rd08_kexec_read_diag *req)
 	void *probe;
 	const uint64_t max_len = RD08_RAMOOPS_SIZE + RD08_TRACE_SIZE;
 	const uint64_t diag_hi_end = RD08_TRACE_PHYS_ADDR + RD08_TRACE_SIZE;
-	const uint64_t diag_lo_end = RD08_TRACE_LOW_PHYS_ADDR + RD08_TRACE_SIZE;
 
 	if (!req || req->size == 0 || req->size > max_len || !req->user_buf)
 		return -EINVAL;
 	end = req->phys_addr + req->size;
 	if (end < req->phys_addr)
 		return -EINVAL;
+	int single_ram_page = (req->size <= PAGE_SIZE &&
+	                       req->phys_addr >= RD08_RAM_BASE && end <= RD08_RAM_END &&
+	                       ((req->phys_addr & ~(PAGE_SIZE - 1ULL)) == ((end - 1ULL) & ~(PAGE_SIZE - 1ULL))));
 	if (!((req->phys_addr >= RD08_RAMOOPS_ADDR && end <= diag_hi_end) ||
-	      (req->phys_addr >= RD08_TRACE_LOW_PHYS_ADDR && end <= diag_lo_end)))
+	      single_ram_page))
 		return -EINVAL;
 
 	probe = (void *)(uintptr_t)__get_free_pages(GFP_KERNEL, 0);
@@ -895,25 +1042,36 @@ static inline uint64_t rd08_read_cntvct(void)
 static long handle_wdt_canary(const struct rd08_kexec_wdt_canary *req)
 {
 	struct rd08_kexec_trace *tr = NULL;
-	struct rd08_kexec_trace saved;
 	uint32_t orig_en = 0, orig_sts = 0, orig_bark = 0, orig_bite = 0;
 	uint32_t bite_ticks, bark_ticks, en_after;
-	uint64_t cntfrq, deadline, daif, probe_pa, lin_off;
-	void *wdt_base, *probe;
+	uint64_t mpidr, cntfrq, deadline, daif;
+	void *wdt_base;
 
 	if (!req || req->magic != RD08_WDT_CANARY_MAGIC ||
 	    req->bite_sec < RD08_WDT_CANARY_MIN_SEC || req->bite_sec > RD08_WDT_CANARY_MAX_SEC)
 		return -EINVAL;
 
+	/* Require execution on primary CPU (affinity 0) */
+	mpidr = arm64_read_mpidr_el1();
+	if ((mpidr & 0xffffffULL) != 0ULL) {
+		printk(KERN_ERR "rd08_kexec: WDT canary must run on CPU0 (MPIDR=0x%llx)\n",
+		       (unsigned long long)mpidr);
+		return -EBUSY;
+	}
+
 	/* A secondary CPU keeps scheduling procd, which keeps petting: no bite. */
-	if (g_sym_cpu_online_mask) {
-		uint64_t online = *(const volatile uint64_t *)(uintptr_t)g_sym_cpu_online_mask;
+	{
+		uint64_t online = (uint64_t)__cpu_online_mask;
 		if ((online & ~1ULL) != 0ULL) {
 			printk(KERN_ERR "rd08_kexec: WDT canary refused, secondary CPUs online (mask=0x%llx)\n",
 			       (unsigned long long)online);
 			return -EBUSY;
 		}
 	}
+
+	if (ensure_owned_trace_page(0, 0) != 0)
+		return -ENOMEM;
+	tr = (struct rd08_kexec_trace *)g_kexec.trace_va;
 
 	cntfrq = rd08_read_cntfrq();
 	if (cntfrq == 0ULL)
@@ -926,24 +1084,25 @@ static long handle_wdt_canary(const struct rd08_kexec_wdt_canary *req)
 	}
 	read_kpss_watchdog_regs(wdt_base, &orig_en, &orig_sts, &orig_bark, &orig_bite);
 
-	/* Linear-map offset from a probe page (as handle_read_diag does). */
-	probe = (void *)(uintptr_t)__get_free_pages(GFP_KERNEL, 0);
-	if (probe) {
-		probe_pa = arm64_va_to_pa_hw(probe);
-		free_pages((unsigned long)(uintptr_t)probe, 0);
-		if (probe_pa != 0ULL) {
-			lin_off = (uint64_t)(uintptr_t)probe - probe_pa;
-			tr = (struct rd08_kexec_trace *)(uintptr_t)(RD08_TRACE_LOW_PHYS_ADDR + lin_off);
-			if (arm64_va_to_pa_hw(tr) != RD08_TRACE_LOW_PHYS_ADDR)
-				tr = NULL;
-		}
-	}
-	if (tr) {
+	bite_ticks = req->bite_sec * RD08_WDT_TICKS_PER_SEC;
+	bark_ticks = (req->bite_sec - 1U) * RD08_WDT_TICKS_PER_SEC;
+	printk(KERN_EMERG "rd08_kexec: WDT CANARY: masking IRQs, arming KPSS WDT bite=%us trace_pa=0x%llx (was EN=0x%x BARK=0x%x BITE=0x%x); expect reset to STOCK\n",
+	       req->bite_sec, (unsigned long long)g_kexec.trace_pa, orig_en, orig_bark, orig_bite);
+	printk(KERN_EMERG "rd08_kexec: WDT CANARY: first a DC CISW (set/way) probe before arming; if the log stops here, set/way traps and the trampoline cache clean would hang\n");
+
+	__asm__ volatile("mrs %0, daif" : "=r"(daif));
+	__asm__ volatile("msr daifset, #0xf" : : : "memory");
+	/* Same set/way walk as the trampoline; a trap here fails before arming. */
+	rd08_dcache_clean_inval_all_setway();
+	en_after = arm_kpss_watchdog_mapped(wdt_base, orig_en, bark_ticks, bite_ticks);
+
+	if (en_after & 1U) {
 		/*
-		 * 0x57f00000 is ordinary stock RAM: borrow the bytes and put them
-		 * back if the bite never comes, so a failed canary leaves no damage.
+		 * Stamp our module-owned page ONLY AFTER IRQs are masked and
+		 * the hardware WDT is confirmed armed (EN bit 0 set). This
+		 * ensures a pre-arm failure or crash can never leave a false
+		 * WDT_CANARY stamp in RAM.
 		 */
-		memcpy(&saved, tr, sizeof(saved));
 		memset(tr, 0, sizeof(*tr));
 		tr->magic = RD08_TRACE_MAGIC;
 		tr->stage = RD08_STAGE_WDT_CANARY;
@@ -954,28 +1113,20 @@ static long handle_wdt_canary(const struct rd08_kexec_wdt_canary *req)
 		dsb_sy();
 		inline_flush_dcache_range(tr, sizeof(*tr));
 		dsb_sy();
-	} else {
-		printk(KERN_WARNING "rd08_kexec: WDT canary: trace page 0x%llx not linear-mapped; testing reset path only\n",
-		       (unsigned long long)RD08_TRACE_LOW_PHYS_ADDR);
-	}
 
-	bite_ticks = req->bite_sec * 32768U;
-	bark_ticks = (req->bite_sec - 1U) * 32768U;
-	printk(KERN_EMERG "rd08_kexec: WDT CANARY: masking IRQs, arming KPSS WDT bite=%us (was EN=0x%x BARK=0x%x BITE=0x%x); expect reset to STOCK\n",
-	       req->bite_sec, orig_en, orig_bark, orig_bite);
-
-	__asm__ volatile("mrs %0, daif" : "=r"(daif));
-	__asm__ volatile("msr daifset, #0xf" : : : "memory");
-	en_after = arm_kpss_watchdog_mapped(wdt_base, orig_en, bark_ticks, bite_ticks);
-
-	if (en_after & 1U) {
 		deadline = rd08_read_cntvct() +
 			   cntfrq * (uint64_t)(req->bite_sec + RD08_WDT_CANARY_GRACE_SEC);
 		while ((int64_t)(rd08_read_cntvct() - deadline) < 0)
 			__asm__ volatile("yield" : : : "memory");
+
+		/* No bite arrived: clear our owned trace stamp before returning. */
+		memset(tr, 0, sizeof(*tr));
+		dsb_sy();
+		inline_flush_dcache_range(tr, sizeof(*tr));
+		dsb_sy();
 	}
 
-	/* Still alive: the bite never came. Undo everything and report it. */
+	/* Still alive: the bite never came. Restore WDT registers and report it. */
 	{
 		volatile uint32_t *reg_rst  = (volatile uint32_t *)((uint8_t *)wdt_base + RD08_WDT_REG_RST);
 		volatile uint32_t *reg_en   = (volatile uint32_t *)((uint8_t *)wdt_base + RD08_WDT_REG_EN);
@@ -991,12 +1142,6 @@ static long handle_wdt_canary(const struct rd08_kexec_wdt_canary *req)
 		*reg_en = orig_en;
 		dsb_sy();
 		*reg_rst = 1U;
-		dsb_sy();
-	}
-	if (tr) {
-		memcpy(tr, &saved, sizeof(saved));
-		dsb_sy();
-		inline_flush_dcache_range(tr, sizeof(*tr));
 		dsb_sy();
 	}
 	__asm__ volatile("msr daif, %0" : : "r"(daif) : "memory");
@@ -1032,10 +1177,8 @@ static int kexec_dev_release(void *inode, void *file)
 	return 0;
 }
 
-static long kexec_dev_ioctl(void *file, unsigned int cmd, unsigned long arg)
+static long kexec_dev_ioctl_locked(unsigned int cmd, unsigned long arg)
 {
-	(void)file;
-
 	switch (cmd) {
 	case RD08_KEXEC_IOC_RESET:
 		kexec_reset_state();
@@ -1087,6 +1230,14 @@ static long kexec_dev_ioctl(void *file, unsigned int cmd, unsigned long arg)
 		}
 		g_kexec.boot = boot;
 		g_kexec.boot_set = 1;
+		if (boot.range_end > boot.range_start) {
+			g_kexec.min_dst_pa = boot.range_start;
+			g_kexec.max_dst_pa = boot.range_end;
+		}
+		if (ensure_owned_trace_page(g_kexec.min_dst_pa, g_kexec.max_dst_pa) != 0) {
+			g_kexec.boot_set = 0;
+			return -ENOMEM;
+		}
 		return 0;
 	}
 
@@ -1098,7 +1249,17 @@ static long kexec_dev_ioctl(void *file, unsigned int cmd, unsigned long arg)
 		st.current_el = (uint32_t)((arm64_read_sysreg_currentel() >> 2) & 3ULL);
 		/* A real EXEC always arms the HW WDT now; report readiness rather than the (legacy) flag. */
 		st.wdt_armed = (g_kexec.boot_set && g_kexec.syms.__ioremap) ? 1U : 0U;
+		st.trace_pa = g_kexec.trace_pa;
 		if (mi54_copy_to_user((void *)(uintptr_t)arg, &st, sizeof(st)) != 0)
+			return -EFAULT;
+		return 0;
+	}
+
+	case RD08_KEXEC_IOC_ALLOC_TRACE: {
+		int rc = ensure_owned_trace_page(g_kexec.min_dst_pa, g_kexec.max_dst_pa);
+		if (rc != 0)
+			return rc;
+		if (mi54_copy_to_user((void *)(uintptr_t)arg, &g_kexec.trace_pa, sizeof(g_kexec.trace_pa)) != 0)
 			return -EFAULT;
 		return 0;
 	}
@@ -1123,6 +1284,18 @@ static long kexec_dev_ioctl(void *file, unsigned int cmd, unsigned long arg)
 	default:
 		return -EINVAL;
 	}
+}
+
+static long kexec_dev_ioctl(void *file, unsigned int cmd, unsigned long arg)
+{
+	long rc;
+
+	(void)file;
+	if (rd08_atomic_xchg(&g_ioctl_latch, 1) != 0)
+		return -EBUSY;
+	rc = kexec_dev_ioctl_locked(cmd, arg);
+	rd08_atomic_set_zero(&g_ioctl_latch);
+	return rc;
 }
 
 extern struct mi54_module __this_module;
@@ -1155,12 +1328,11 @@ static int rd08_kexec_init(void)
 	g_kexec.syms.__ioremap = kallsyms_lookup_name("__ioremap");
 	g_kexec.syms.iounmap = kallsyms_lookup_name("iounmap");
 
-	/* Optional data symbols (not part of the SET_SYMS ABI); best-effort. */
+	/* Optional data symbol (not compiled when CONFIG_KEXEC_CORE=n). */
 	g_sym_kexec_in_progress = kallsyms_lookup_name("kexec_in_progress");
-	g_sym_cpu_online_mask = kallsyms_lookup_name("__cpu_online_mask");
-	printk(KERN_INFO "rd08_kexec: data syms kexec_in_progress=0x%llx __cpu_online_mask=0x%llx (0 = needs CONFIG_KALLSYMS_ALL; step skipped)\n",
-	       (unsigned long long)g_sym_kexec_in_progress,
-	       (unsigned long long)g_sym_cpu_online_mask);
+	printk(KERN_INFO "rd08_kexec: cpu_online_mask=0x%lx kexec_in_progress=0x%llx\n",
+	       (unsigned long)__cpu_online_mask,
+	       (unsigned long long)g_sym_kexec_in_progress);
 
 	ret = misc_register(&kexec_miscdev);
 	if (ret != 0) {

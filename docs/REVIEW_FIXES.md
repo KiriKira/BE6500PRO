@@ -185,3 +185,72 @@ kexec 不走 reboot notifier。如果 WDT 咬复位时高通 download（crashdum
 - 已有 segment 时拒绝 `SET_BOOT`（`-EBUSY`）：已分配的源页只避开了旧的启动窗口，新窗口可能覆盖它们，trampoline 就会在读源页之前把它们覆盖掉。
 - EXEC 重新武装 WDT 前校验原厂 bark/bite：bite 不在 10–32 s 内就改用 `wdt_timeout_sec`；bark ≥ bite 时改为 bite − 1 s。
 - 测试 `tests/test_kmod_state.py`：把 `rd08_kexec.c` 原样编译成静态 aarch64 用户态程序（`tests/kmod_harness/` 提供假的 ABI 头），在 qemu-aarch64 下运行。覆盖上述各项、拷贝表与 payload 逐块一致，以及 RESET / 卸载后无内存泄漏。CI 安装 `qemu-user` 并强制运行；本地没有 qemu 时跳过，只做静态检查。
+
+---
+
+## 9. 第三轮 Review 修复（PR #1 补充取证 + P0/P1/P2 全量收口）
+
+基于 [REVIEW2_FOLLOWUP_EVIDENCE.md](REVIEW2_FOLLOWUP_EVIDENCE.md) 实机只读取证及独立静态审阅，本轮补修以下问题：
+
+1. **trampoline 全量 Set/Way 缓存清理（P0）**：实测 6.18 `Image` 文件长 `41,117,704 B`，头声明 `image_size = 41,484,288 B`，尾部有 **358 KiB** `.bss`/`init_pg_dir` 未被 copy 表覆盖。`arm64_trampoline.S` 在关 `SCTLR_EL1.M|C|I` 后、拷贝前增加标准 ARMv8 Set/Way 全量 L1D+L2 `dc cisw`，消除 `.bss`/`init_pg_dir` 与整机其余 RAM 的 Stage-1 脏行回写风险。
+2. **飞行黑匣子改用模块自有分配页（P1）**：`rd08_kexec.ko` 新增 `RD08_KEXEC_IOC_ALLOC_TRACE`，在 `SET_BOOT` 与 `WDT_CANARY` 中统一通过 `alloc_safe_page()` 分配自有 4 KiB 页（经 `STATUS.trace_pa` 返回），`rd08-kexec-load` 将其注入 Stage-2 `/memreserve/` 并持久化 PA 到 `$STATE_DIR/last_trace_pa` / `wdt_canary.meta`；彻底取消对未取得所有权的固定地址 `0x57f00000` 的写入。
+3. **修复 `kmod-dry-run` 副核误拒与 `__cpu_online_mask` 解析（P1）**：原厂 `CONFIG_KALLSYMS_ALL=n`，`__cpu_online_mask` 改为直接绑定 `EXPORT_SYMBOL(__cpu_online_mask)`（内核 `__ksymtab` 解析），并将副核在线 `-EBUSY` 硬门禁限定在非 `DRY_RUN` 的真实 `EXEC` 与 `WDT_CANARY`（并补齐 `handle_wdt_canary()` 的 `MPIDR == 0` 校验）。
+4. **收紧 `wdt-canary` 判定（P1）**：`handle_wdt_canary()` 仅在 `msr daifset, #0xf` 且 KPSS WDT 确认武装成功之后才向自有页写入 `WDT_CANARY` + `stamp`；`wdt-canary-result` 将重启、RAM 保留与复位源判定拆开，自有页未保留时一律返回 `INCONCLUSIVE`（退出码 `2`），不再把人工断电误判为 `PASS`；失败返回时恢复 `panic_on_rcu_stall` 并卸载模块。
+5. **修复 `/etc` overlay 健康检查门禁（P1）**：`openwrt/files/etc/init.d/rd08-healthcheck` 不再只检 `/mnt/other_vol`，而是通过 `/proc/mounts` 校验 `/etc` 实际以 `overlay` + `upperdir=/mnt/other_vol/openwrt/upper/etc` 挂载；空间不足或 overlay 失败退回 RAM `/etc` 时强制回滚且绝不清除 `kexec_trial`。
+6. **修正 `quiesce_stock_services()` 真实 `lsmod` 拓扑与 `deadman` 顺序（P1）**：按实机 `lsmod` 补齐 `monitor`/`smart_antenna`/`telemetry_agent`/`qca_mcs` 并将 `ath_pktlog`、`qca_nss_ppe_tun`/`vlan`/`vp`/`dp`/`ppe` 调整为严格叶节点优先拓扑序；PCIe 枚举改读 `/sys/bus/pci/devices/*`（原厂无 `lspci`）并先 `unbind` `cnss_pci` 再 `remove`；`start_deadman()` 改为先 `sync; reboot -f` 再 `sysrq b`。
+7. **宿主机 `rd08-bringup.py` 与 bundle 收口（P1/P2）**：`boot-once`/`wdt-canary` 轮询循环补齐 `run_remote()` 网络异常捕获；`boot-once` 严格匹配 `6.18` 并将 `verify-618` 改为真实功能验收门禁（BTF/nftables/overlay）；`--use-system-ssh` 显式拒绝不支持的 `--host-key`/`--accept-new-host-key` 组合；bundle 与 staging 清单纳入 `seed-stock-config.sh`（共 8 文件）。
+8. **`reserved-memory` 严格校验 `no-map` 与准确必保表（P2）**：`fdt_collect_reserved_ex()` 采集 `no-map`/`reusable` 属性并拒绝缺少 `no-map` 或带 `reusable` 的节点；移除 disabled `qcn9224_pcie0`（原表 82 MiB 笔误）与动态 `dma_pool1@1` 固定地址假设，DTS 精确保留 `mlo_global_mem_0@4db00000` + `qcn9224_pcie1@51e00000` + `rsvd_vendor@56200000` + `ramoops@7e000000`。
+9. **Wi-Fi `board-2.bin` 补齐 `BD_IE_REGDB` 支持（P2）**：`ath12k-board2.py` 新增 `--regdb` / `lookup-regdb` / `extract-regdb`，`apply-rd08-port.sh` 优先封装 `openwrt/wifi-board/regdb-xiaomi_be6500-pro.bin`，缺省时自动从上游 `board-xiaomi_be6500.*` 提取 `BD_IE_REGDB` 封装进 `board-2.bin`。
+10. **杂项修复**：修正 `stage_segment()` 首个段起点高于 `boot.range_start` 时覆写 `min_dst_pa` 的 Bug；`RD08_WDT_TICKS_PER_SEC` 对齐实机 `sleep_clk = 32000 Hz`；移除已被取代的 `docs/KEXEC_RISK_FROM_REVERSE_ENGINEERING.md` 并修正 `UBOOT_REVERSE_ENGINEERING.md` 三处事实笔误。
+
+## 10. PR #3 review 后续修复
+
+针对 PR #3 的 review 结论补修如下。本节修订 §9 第 2、4、6 条的部分做法。
+
+1. **CI 阻塞：kmod harness（Blocker）**：PR #2 引入的 harness `MAIR_EL1` mock 常量写错（Attr4 不是 `0xff`），dry-run 在 4 核在线时被误判失败。现改为 Linux 5.4 实际值 `0x0000bbff440c0400`。dry-run 路径因此不再是死代码，链接需要 `rd08_arm64_trampoline_start/end`。harness 用同一个 asm 块定义这两个符号：分属两个对象时 `end - start` 是 UB，`tramp_size` 校验会失败。
+2. **黑匣子改为双写：自有页 + 固定低地址页（P1，修订 §9.2）**：只用自有页时，WDT 回滚后的原厂启动很可能覆写这个任意 PA 的页（原厂 5.4 自顶向下分配，曾实测 `0x7e100000` 被 `STACK_END_MAGIC` 覆盖）。这样 `dump-log` 读不到记录，`wdt-canary-result` 也大多只能给出 INCONCLUSIVE。§5 当初建议「分配页 + /memreserve」，但 `/memreserve/` 只在 6.18 里生效，挡不住原厂重启，这个建议本身不完整。现在的做法：
+   * `EXEC` 在 `device_shutdown()` + `syscore_shutdown()` 之后、IRQ 已屏蔽且只剩一个在线 CPU 时，把记录复制到 `0x57f00000`，之后的阶段和 trampoline 都写这一页；自有页继续记录到 `BRANCH_TRAMP`。写之前用 `AT S1E1R` 确认线性映射，并确认该页不含模块自己的代码、`g_kexec` 或当前栈；任一条件不满足就只写自有页。dry-run 打印 `fixed_trace_pa=... usable=0/1`。
+   * EXEC 记录的 `canary_ts` 改作 session id，取值为自有页 PA，与 loader 写的 `last_trace_pa` 相同。`ramoops-dump` 打印 `session`；`dump-log` 先读固定页，并判断记录属于本次尝试还是旧记录（STALE），然后读自有页，最后读 legacy 页。
+   * `WDT_CANARY` 在武装 WDT 后同时盖章自有页和固定页；固定页的原内容先保存，未发生 bite 时写回。`wdt-canary-result` 两页都读：任一页的 stamp 匹配即 PASS，并给出 `fixed=yes/no owned=yes/no`；只有自有页保留时打印 WARNING，因为真实 EXEC 卡死时最关键的是固定页。
+   * 6.18 DTS 恢复 `kexec_trace_low@57f00000` `no-map`；loader 必保表恢复 `flight_recorder`；`test_reserved_check.py` 增加缺页即拒绝的用例。
+3. **EXEC 的 trace 页处理（Low）**：自有页的 PA 在 `SET_BOOT` 之后已写进 Stage-2 `/memreserve/` 和磁盘，`EXEC` 不再重新分配，只做检查：无页返回 `-EINVAL`，与 boot window 重叠返回 `-EBUSY`，与段重叠返回 `-EFAULT`。检查放在分配 trampoline/页表之前，错误路径不再泄漏 3 个页。
+4. **loader 的 DTB 尺寸余量（Low）**：trace `/memreserve/` 是在 `SET_BOOT` 之后才补进 DTB 的，DTB 因此会变长。为此 boot window 末端和自动放置的 initrd 起点都预留 `RD08_DTB_TRACE_SLACK`（64 B）。补丁失败、或补丁后会压到 initrd 或超出 window 时打印 WARN，不再静默。
+5. **Set/Way 陷入可诊断（Medium）**：如果 EL2 设置了 `HCR_EL2.TSW`，`DC CISW` 会陷入，而 MMU 关闭后没有异常向量，结果是静默挂死。现做两处改动：trampoline 在 Set/Way 清理之前写入新阶段 `RD08_STAGE_TRAMP_CACHE_CLEAN`（6），`ramoops-dump` 给出对应名称和提示；`WDT_CANARY` 在屏蔽 IRQ 之后、武装 WDT 之前先跑一遍同样的 Set/Way 遍历，KERN_EMERG 日志会指明「日志停在这里 = set/way 陷入」。
+6. **dead-man 不会再被 sync 卡住（Medium，修订 §9.6）**：改为 `sync & sleep 5; echo b > /proc/sysrq-trigger; sleep 2; reboot -f -n`。前台 `sync` 遇到 UBIFS/flash 卡顿会一直停在 D 状态；BusyBox 的 `reboot -f` 也会先 `sync()`，只有加 `-n` 才跳过。sysrq-b 直接复位，不经过 `device_shutdown()`。
+7. **杂项**：删除 preinit 里没有任何地方读取的 `/tmp/.rd08_etc_overlay_ok`；修复 `REVIEW2_FOLLOWUP_EVIDENCE.md` 中指向已删除文档的链接。
+
+未改：`READ_DIAG` 只允许 root 调用，且已限定在 RAM 范围，保持现状。review 里说 trampoline 注释「CPU1-3」有误，这一条是我判断错了：IPQ5322 是 4 核，注释正确。
+
+仍需实机验证：固定页在原厂重启后能否保留，由新的 `wdt-canary` + `wdt-canary-result` 的 `fixed=yes/no` 直接测得。Set/Way 探测是否通过，看 canary 日志能否走到武装 WDT。
+
+---
+
+## 11. PR #3 二轮 review 修复（修订 §10.2，收口 P1/P2 与残余项）
+
+针对 PR #3（`fbd3aaa`）的独立审阅，保留 §10 中已验证有效的改动（CI kmod harness 修复、WDT canary 中的 Set/Way 陷入探测、dead-man 有界 `sync`、EXEC 中 trace 页前置校验防 3 页泄漏），并收口全部 5 条新发现 + 1 条 regdb 补充 + 3 条残余项：
+
+1. **彻底移除未持有固定地址 `0x57f00000` 写入（P1，修订 §10.2）**：`map_fixed_trace()` 仅排除少量符号与当前栈，不能排除 `rd08_alloc_node`、活跃页表、完整调用栈以及 canary 路径中仍在运行的设备 DMA。现已彻底删除 `map_fixed_trace()` 与 `RD08_TRACE_LOW_PHYS_ADDR`；模块只向 `alloc_safe_page()` 合法分配的自有页写入（并从最多 32 次探测中择取最低 PA 以尽量避开原厂 5.4 自顶向下分配，同时立即归还其余页），DTS 与 loader 必保表同步移除 `kexec_trace_low@57f00000`。
+2. **`wdt-canary-result` 严格拆解三项事实且不再以 `PASS` / exit 0 放行（P1）**：`boot_id` 变化且自有页 stamp 留存只能证明「武装后发生了暖复位」，无法在无硬件复位源寄存器的原厂 5.4 上证明复位源一定是 KPSS WDT bite。现分别报告 `rebooted`、`trace_preserved`、`wdt_bite_confirmed=inconclusive`，留存时返回 `RESULT: INCONCLUSIVE`（退出码 `2`），未留存时返回 `RESULT: INCONCLUSIVE`（退出码 `4`，避开 `HostKeyError` 的 `3`），绝不再作为安全门禁返回 `PASS`。
+3. **补齐 `host/rd08-bringup.py` 中 `cmd_verify_618()` / `cmd_dump_log()` 异常处理（P2）**：`cmd_boot_once()` 检测到新内核后调用 `cmd_verify_618()` / `cmd_dump_log()` 时，瞬态网络/SSH 传输异常在原 `deadline` 内重试，`HostKeyError` 统一返回 `3`，真实 `verify-618` 验收失败（非零返回码）直接传播不重试。
+4. **独立 `attempt_id` 取代 `trace_pa` 兼任 session ID（P2）**：`struct rd08_kexec_boot` 新增 `uint64_t attempt_id`，`rd08-kexec-load` 每次 EXEC 从 `/dev/urandom` 生成唯一非零 64 位 ID，同步写入 `last_trace_pa`（`trace_pa=0x... attempt_id=0x...`）与 `trace.canary_ts`；`ramoops-dump` 与 `kexec-safe-boot.sh dump-log` 按 `attempt_id` 判定 `MATCH`/`STALE`，杜绝自有页 PA 复用误判。
+5. **DTB 扩容后完整重跑地址与重叠校验（P2）**：`rd08-kexec-load` 在 `SET_BOOT` 前按 `patched_dtb_len + RD08_DTB_TRACE_SLACK` 预检 RAM 范围、reserved 与 kernel/initrd 重叠；`fdt_patch_chosen_ex()` 注入自有 trace 页 `/memreserve/` 后，按最终 `dtb_with_trace_len` 重跑完整 `validate_pa_range()`、kernel+BSS 重叠、initrd 重叠、`window_end` 及 `verify_stage2_reserved()`；任一校验失败直接报错复位并恢复副核，不再静默放行或提前宣称已加入 `/memreserve/`。
+6. **`apply-rd08-port.sh` 缺少 `BD_IE_REGDB` 默认直接失败（补充）**：打包原始 BDF 生成 `board-2.bin` 时，若本地 `regdb-xiaomi_be6500-pro.bin` 与上游 `board-xiaomi_be6500.*`/`board-glinet_gl-be6500.*` 均无可用 `BD_IE_REGDB`，默认报错退出（除非显式设置 `RD08_ALLOW_MISSING_REGDB=1`），不再静默产出无 regdb IE 的容器。
+7. **三项残余加固**：
+   - `kmod/rd08_kexec.c` 新增 `g_ioctl_latch`（LL/SC 原子锁），串行化同一打开 fd 上的并发 `ioctl`（并发进入返回 `-EBUSY`）。
+   - `openwrt/files/lib/preinit/75_rd08_isolated_overlay` 移除找不到 `${RD08_UBI_VOL:-data}` 卷时盲目回退 `${ubi_dev}_0` 的兜底，避免误挂载未知 UBI 卷。
+   - `.github/workflows/build-rd08-6.18.yml` 新增 `pull_request` 触发的轻量 `stage1-tests` 任务（含 `qemu-aarch64` kmod harness），重型 `build-rd08` 保持仅在 `push: main` 与 `workflow_dispatch` 运行。
+
+## 12. §11 的残留收尾
+
+1. `kexec-safe-boot.sh wdt-canary` 的提示日志去掉了遗留的 `PASS ... (fixed low page and/or owned page)`，改为说明：能拿到的最好结果是 `INCONCLUSIVE rc=2` + `trace_preserved=yes`；没咬（FAIL）或路由器回不来时不要 boot-once。
+2. README 第 5 步改为按退出码判断 canary 结果（2 / 4 / 1 或回不来），不再写「不通过就不要 boot-once」。README 目录树与 `docs/ARCHITECTURE.md` 中把 `0x57f00000` 当主黑匣子的描述，改为模块自有页 + `attempt_id`。
+3. `rd08-kexec-load` 在 `SET_BOOT` 之后如果 `STATUS` 失败或 `trace_pa == 0`，直接报错、复位模块并恢复副核，不再静默跳过 `/memreserve/` 和 `last_trace_pa`。
+
+## 13. PR #3 复审 3 项 P2 与收口修复
+
+针对 PR #3（`ac82ee6`）复审发现的 3 项 P2 与低优先级项收口如下：
+
+1. **统一区分 SSH 传输/密钥失败与远端命令退出码（P2）**：`host/rd08-bringup.py` 新增 `SSHTransportError`。`PureSSHv2Client.exec_cmd()` 在未收到 `exit-status` 时抛出 `SSHTransportError`（不再静默返回 `255`）；`--use-system-ssh` 在 `rc == 255` 时按 `stderr` 明确区分 `HostKeyError`（返回 `3`）与 `SSHTransportError`（在原 `deadline` 内重试）；`cmd_dump_log()` 不再于失败时落盘残缺日志，`cmd_boot_once()` 检查其返回值并重试传输失败。
+2. **自有 trace 页双层避让 Stage-2 固件保留区（P2）**：`kmod/rd08_kexec.c` 的 `ensure_owned_trace_page()` 通过 `alloc_safe_page_bounded()` 将自有页严格限定在 `[RD08_SAFE_RAM_START, RD08_SAFE_RAM_END)`（`0x56300000..0x7e000000`），彻底避开原厂 RAM 与 Stage-2 `q6_region`/`wcss` 的 `[0x4d300000, 0x4d900000)` 交集；`tools/rd08-kexec-load.c` 在注入 `/memreserve/` 前额外用 `verify_trace_not_reserved()` 检查 Stage-2 DTB 全部活跃 `/reserved-memory` 与 `/memreserve/`，存在任何冲突即报错复位。
+3. **trace 元数据落盘错误传播与可信日志恢复（P2）**：`write_text_file_synced()` 检查 `fsync()`、`close()` 并同步父目录项；显式指定 `--trace-pa-file` 时，写入失败默认中止 `EXEC`（除非显式传入 `--allow-trace-file-fail`）；`kexec-safe-boot.sh dump-log` 在 `last_trace_pa` 缺失时可从本次截断重写的 `last_boot.log` 成对恢复 `PA + attempt_id`。
+4. **CI 拆分为独立轻量 workflow 与注释同步**：新增 `.github/workflows/stage1-tests.yml`（覆盖 `pull_request` 与 `push: main` 的全部代码/`host/**`/`tests/**`/`Makefile`），避免改单测触发 1.5 小时 OpenWrt 固件构建；清理 `scripts/kexec-safe-boot.sh` 顶部旧 `PASS` 注释并同步 PR #3 描述。

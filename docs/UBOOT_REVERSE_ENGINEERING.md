@@ -152,38 +152,40 @@ MIWIFI ROOT CA0 → GENERAL MIWIFI ATTESTATION CA1 → 设备证书
 
 全部来自 `cat /sys/firmware/fdt`（57,344 B）与 `cat /proc/iomem`，只读 dump、离线解析。
 
-### 7.1 原厂 `reserved-memory`（14 节点，合计 174 MB）
+### 7.1 原厂 `reserved-memory`（16 子节点；全部带 `no-map`，无 `reusable`，完整属性见 [REVIEW2_FOLLOWUP_EVIDENCE.md](REVIEW2_FOLLOWUP_EVIDENCE.md) §1）
 
 ```
-tzapp@49B00000              6.0 MB      0x49b00000 - 0x4a100000
-uboot@4A100000              4.0 MB      0x4a100000 - 0x4a500000
-sbl@4A500000                1.0 MB      0x4a500000 - 0x4a600000
-tz@4A600000                 2.0 MB      0x4a600000 - 0x4a800000
-smem@4A800000               1.0 MB      0x4a800000 - 0x4a900000
-wcnss@4a900000             35.0 MB      0x4a900000 - 0x4cc00000
-m3_dump@4cc00000            1.0 MB      0x4cc00000 - 0x4cd00000
-q6_etr_dump@1               1.0 MB      0x4cd00000 - 0x4ce00000
-q6_caldb_region@4ce00000    5.0 MB      0x4ce00000 - 0x4d300000
-mlo_global_mem_0@0x4db00000 17.0 MB     0x4db00000 - 0x4ec00000
-qcn9224_pcie0@4ec00000     50.0 MB      0x4ec00000 - 0x51e00000
-qcn9224_pcie1@51e00000     50.0 MB      0x51e00000 - 0x55000000
-rsvd1@56200000              0.5 MB      0x56200000 - 0x56280000
-rsvd2@56280000              0.5 MB      0x56280000 - 0x56300000
+tzapp@49B00000              6.0 MB      0x49b00000 - 0x4a100000  (no-map)
+uboot@4A100000              4.0 MB      0x4a100000 - 0x4a500000  (no-map)
+sbl@4A500000                1.0 MB      0x4a500000 - 0x4a600000  (no-map)
+tz@4A600000                 2.0 MB      0x4a600000 - 0x4a800000  (no-map)
+smem@4A800000               1.0 MB      0x4a800000 - 0x4a900000  (no-map)
+wcnss@4a900000             35.0 MB      0x4a900000 - 0x4cc00000  (no-map)
+m3_dump@4cc00000            1.0 MB      0x4cc00000 - 0x4cd00000  (no-map)
+q6_etr_dump@1               1.0 MB      0x4cd00000 - 0x4ce00000  (no-map)
+q6_caldb_region@4ce00000    5.0 MB      0x4ce00000 - 0x4d300000  (no-map)
+mlo_global_mem_0@0x4db00000 17.0 MB     0x4db00000 - 0x4ec00000  (no-map)
+qcn9224_pcie0@4ec00000     50.0 MB      0x4ec00000 - 0x51e00000  (no-map, status="disabled")
+qcn9224_pcie1@51e00000     50.0 MB      0x51e00000 - 0x55000000  (no-map, status="ok")
+rsvd1@56200000              0.5 MB      0x56200000 - 0x56280000  (no-map)
+rsvd2@56280000              0.5 MB      0x56280000 - 0x56300000  (no-map)
+dma_pool0@0                 9.0 MB      无固定 reg，仅 size=0x900000 (no-map, status="disabled")
+dma_pool1@1                 9.0 MB      无固定 reg，仅 size=0x900000 (no-map, status="ok", 运行态动态分配)
 ```
 
 ### 7.2 `/memreserve/` 与 `/proc/iomem` 事实
 
 ```
-/memreserve/        0x484ef000 + 0xe000            (28 KB; iomem: 484ef000-484fcfff : reserved)
+/memreserve/        0x484ef000 + 0xe000            (56 KiB = 57,344 B，即原厂 FDT 自身; iomem: 484ef000-484fcfff : reserved)
 低端内核保留         0x40ac0000 - 0x40b4ffff        (576 KB : reserved)
 MemTotal            883956 kB
 System RAM          40000000-49afffff / 4d300000-4dafffff / 4ec00000-51dfffff
                     55000000-561fffff / 56300000-7f6fffff
-高端 IOMMU/DMA 保留  0x7e4f4000 - 0x7f6fffff        (iomem 内多段 reserved)
-dma_pool1           0x7f700000 - 0x7fffffff        (no-map)
+高端 memblock 保留   0x7e4f4000 - 0x7f6fffff        (原厂 5.4 启动时顶向下 memblock 分配)
+dma_pool1@1 动态落点 0x7f700000 - 0x7fffffff        (9 MiB，由原厂内核动态分配，非 FDT 固定 reg)
 ```
 
-> 注意：`0x4ec00000-0x51dfffff` 在 `/proc/iomem` 里显示为 `System RAM`，但同一区间在 FDT 的 `reserved-memory` 中是（disabled 的）`qcn9224_pcie0`。即 **iomem 的 "System RAM" 不等于 "可自由分配"**——判断保留区必须以 FDT `reserved-memory` 为准，不能只看 iomem。（`0x55000000-0x561fffff` 则确实是空闲 RAM：`qcn9224_pcie1` 止于 `0x55000000`，`rsvd1` 起于 `0x56200000`。）
+> 说明：`0x4ec00000-0x51dfffff` 在 `/proc/iomem` 中显示为普通 `System RAM`，是因为原厂 FDT 中 `qcn9224_pcie0@4ec00000` 为 `status="disabled"`，原厂内核忽略了该节点（并非隐藏硬件保留）。`0x55000000-0x561fffff` 同样为空闲 RAM。
 
 ### 7.3 PSCI / secondary core 事实
 

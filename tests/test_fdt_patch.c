@@ -105,6 +105,20 @@ static void check_patch(int with_chosen)
 	assert(be64_get(val) == 0x5ca00000ULL);
 
 	free(out);
+
+	/* Also test fdt_patch_chosen_ex appending an extra /memreserve/ entry */
+	out = NULL;
+	out_len = 0;
+	assert(fdt_patch_chosen_ex(raw, raw_len, cmd, 0, 0, 0x56400000ULL, 0x1000ULL, &out, &out_len) == 0);
+	{
+		uint64_t rs[8], rsz[8];
+		uint32_t rfl[8];
+		size_t nr = 0;
+		assert(fdt_collect_reserved_ex(out, out_len, rs, rsz, rfl, 8, &nr) == 0);
+		assert(nr == 1 && rs[0] == 0x56400000ULL && rsz[0] == 0x1000ULL);
+		assert((rfl[0] & FDT_RSV_MEMRESERVE) != 0 && (rfl[0] & FDT_RSV_NO_MAP) == 0);
+	}
+	free(out);
 }
 
 int main(void)

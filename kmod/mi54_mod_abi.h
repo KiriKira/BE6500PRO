@@ -152,6 +152,8 @@ extern unsigned long __arch_copy_to_user(void *to, const void *from, unsigned lo
 extern int misc_register(struct mi54_miscdevice *misc);
 extern void misc_deregister(struct mi54_miscdevice *misc);
 extern unsigned long kallsyms_lookup_name(const char *name);
+/* Exported directly via EXPORT_SYMBOL(__cpu_online_mask) in Linux 5.4 kernel/cpu.c (CONFIG_MODVERSIONS=n). */
+extern const volatile unsigned long __cpu_online_mask;
 extern void *memset(void *s, int c, size_t n);
 extern void *memcpy(void *dest, const void *src, size_t n);
 

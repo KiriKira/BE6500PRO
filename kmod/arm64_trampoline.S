@@ -50,10 +50,75 @@ rd08_arm64_trampoline_start:
 	dsb	sy
 	isb
 
+	/*
+	 * Clean and invalidate ALL data/unified caches up to LoC (L1D + L2 on
+	 * Cortex-A53) by Set/Way BEFORE copying anything. Only CPU0 is online
+	 * (CPU1-3 powered down via PSCI CPU_OFF) and IRQs are masked, and all
+	 * staged source pages / copy tables / trampoline were already cleaned to
+	 * PoC before MMU disable. Emptying L1/L2 here guarantees ZERO stale
+	 * Stage-1 dirty lines remain anywhere in cache -- covering not only the
+	 * copied kernel bytes, but also the ~358 KiB uncopied Image .bss /
+	 * init_pg_dir tail and all other RAM that Linux 6.18 touches before
+	 * enabling caches. Uses scratch registers x0..x12 only (x19..x25 kept).
+	 *
+	 * Record stage 6 first: if EL2 traps DC CISW there is no vector to take
+	 * it with the MMU off, and the board hangs until the WDT bites. Stage 6
+	 * (instead of 5 from the module) tells that hang apart from earlier ones.
+	 * The module flushed the record before branching here, so its line is
+	 * clean (or absent) and this non-cacheable store cannot be overwritten
+	 * by a later write-back; the set/way walk only invalidates it.
+	 */
+	cbz	x20, .Lsetway_begin
+	mov	w9, #6			/* RD08_STAGE_TRAMP_CACHE_CLEAN */
+	str	w9, [x20, #0x04]
+	dsb	sy
+.Lsetway_begin:
+	mrs	x0, clidr_el1
+	ubfx	x1, x0, #24, #3		/* LoC (bits [26:24]) */
+	lsl	x1, x1, #1		/* x1 = LoC * 2 */
+	cbz	x1, .Ldcache_all_done
+	mov	x2, xzr			/* x2 = level << 1 (0, 2, 4, ...) */
+.Lsw_level_loop:
+	add	x3, x2, x2, lsr #1	/* x3 = level * 3 */
+	lsr	x4, x0, x3
+	and	x4, x4, #7		/* Ctype for this level */
+	cmp	x4, #2
+	b.lt	.Lsw_next_level		/* 0=none, 1=I-only; skip */
+	msr	csselr_el1, x2		/* select Data/Unified cache at level */
+	isb
+	mrs	x4, ccsidr_el1
+	and	x5, x4, #7
+	add	x5, x5, #4		/* x5 = log2(line_bytes) */
+	ubfx	x6, x4, #3, #10		/* x6 = max_way (Associativity - 1) */
+	clz	w7, w6			/* x7 = way_shift (32 - ceil(log2(Assoc))) */
+	ubfx	x8, x4, #13, #15	/* x8 = max_set (NumSets - 1) */
+	mov	x9, x6
+.Lsw_way_loop:
+	mov	x10, x8
+.Lsw_set_loop:
+	lsl	x11, x9, x7		/* way << way_shift */
+	orr	x11, x11, x2		/* | (level << 1) */
+	lsl	x12, x10, x5		/* set << log2(line_bytes) */
+	orr	x11, x11, x12
+	dc	cisw, x11
+	subs	x10, x10, #1
+	b.ge	.Lsw_set_loop
+	subs	x9, x9, #1
+	b.ge	.Lsw_way_loop
+.Lsw_next_level:
+	add	x2, x2, #2
+	cmp	x2, x1
+	b.lt	.Lsw_level_loop
+.Ldcache_all_done:
+	mov	x2, xzr
+	msr	csselr_el1, x2
+	dsb	sy
+	isb
+
 	cbz	x20, .Ltable_loop
 	mov	w9, #7			/* RD08_STAGE_TRAMP_MMU_OFF */
 	str	w9, [x20, #0x04]
-	dc	civac, x20
+	dc	ivac, x20
 	dsb	sy
 
 .Ltable_loop:
@@ -145,7 +210,7 @@ rd08_arm64_trampoline_start:
 	mov	x14, x20
 	add	x15, x20, #0x60
 .Lflush_trace:
-	dc	civac, x14
+	dc	ivac, x14
 	add	x14, x14, x23
 	cmp	x14, x15
 	b.lo	.Lflush_trace

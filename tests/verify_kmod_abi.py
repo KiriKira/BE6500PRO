@@ -60,6 +60,7 @@ ALLOWED_UNDEF_SYMS = {
     "misc_register",
     "misc_deregister",
     "kallsyms_lookup_name",
+    "__cpu_online_mask",
     "memcpy",
     "memset",
 }

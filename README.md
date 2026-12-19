@@ -27,7 +27,7 @@ rd08-kexec-openwrt/
 ├── tools/
 │   ├── fdt_patch.{c,h}                 # FDT /chosen (bootargs + initrd) 二进制补丁器
 │   ├── rd08-kexec-load.c               # ARM64 Image 校验 + /proc/iomem 安全检查 + 加载器
-│   ├── ramoops-dump.c                  # 读取 0x57f00000 主黑匣子 / 0x7e000000 ramoops / 0x7e100000 回退 (支持 READ_DIAG)
+│   ├── ramoops-dump.c                  # 读取模块自有黑匣子页 (--addr) / 0x7e000000 ramoops / 0x7e100000 回退 (支持 READ_DIAG)
 │   └── Makefile
 ├── docs/
 │   ├── ARCHITECTURE.md                 # 分区隔离、内存布局与四层防变砖机制说明
@@ -64,7 +64,7 @@ make test
 ## 构建 Linux 6.18 内核与 rootfs（二选一）
 
 * **方式 A（推荐）：GitHub Actions 云端编译（已对接 `KiriKira/BE6500PRO`）**  
-  推送到 `main` 后自动触发（也可手动触发）`.github/workflows/build-rd08-6.18.yml`，产出 Artifact `rd08-openwrt-6.18-bundle`（压缩包内含 `abi_test.ko`、`rd08_kexec.ko`、`rd08-kexec-load`、`ramoops-dump`、`kexec-safe-boot.sh`、`Image.gz`、`rd08.dtb` 与 `.config`）。
+  推送到 `main` 后自动触发（也可手动触发）`.github/workflows/build-rd08-6.18.yml`，产出 Artifact `rd08-openwrt-6.18-bundle`（压缩包内含 `abi_test.ko`、`rd08_kexec.ko`、`rd08-kexec-load`、`ramoops-dump`、`kexec-safe-boot.sh`、`seed-stock-config.sh`、`Image.gz`、`rd08.dtb` 与 `.config`）。
 * **方式 B：具备完整 OpenWrt 编译依赖的本地 Linux 主机**  
   安装 `build-essential flex bison gawk unzip rsync device-tree-compiler dwarves libelf-dev libssl-dev libncurses-dev zlib1g-dev zstd swig python3-pyelftools` 后运行 `./openwrt/scripts/build-local.sh`。
 
@@ -83,7 +83,7 @@ make test
 # 1. 下载最新 CI 构建产物到 build/bundle/
 ./host/rd08-bringup.py fetch
 
-# 2. 安全推送 7 个文件到路由器 /data/other/openwrt-boot/（零触碰引导区与原厂配置）
+# 2. 安全推送 8 个文件到路由器 /data/other/openwrt-boot/（零触碰引导区与原厂配置）
 ./host/rd08-bringup.py --password <ssh_pw> stage
 
 # 3. (可选，路由器本机执行) 从原厂配置隔离迁移 Wi-Fi/PPPoE/root 口令到 6.18 overlay (0600 仅存路由器本地)
@@ -93,8 +93,13 @@ make test
 ./host/rd08-bringup.py --password <ssh_pw> preflight
 
 # 5. 首次 boot-once 之前必做：WDT 咬复位自检（会重启路由器一次）。
-#    验证"原厂关中断挂死 + 无人喂狗"时 KPSS WDT 能复位回原厂，而不是落进高通 download 模式；
-#    不通过（路由器不回来，需要断电重启）就不要 boot-once。详见 docs/REVIEW_FIXES.md §7.3
+#    验证"原厂关中断挂死 + 无人喂狗"时 KPSS WDT 能复位回原厂，而不是落进高通 download 模式。
+#    原厂 5.4 读不到硬件复位原因，所以结果最多是 INCONCLUSIVE，按退出码判断：
+#      2：武装 WDT 后暖复位回原厂，黑匣子页也保留了。这是能拿到的最好结果。
+#      4：路由器回来了但黑匣子页没保留，无法排除冷重启；期间没人动过电源的话，复位大概率来自 WDT，
+#         但 boot-once 失败后 dump-log 多半读不到 trace。
+#      1（FAIL，没咬）或路由器不回来（需要断电重启）：不要 boot-once。
+#    详见 docs/REVIEW_FIXES.md §7.3 与 §11.2
 ./host/rd08-bringup.py --password <ssh_pw> wdt-canary
 
 # 6. 单次跳转试飞 6.18 并自动轮询验收（若回退 5.4 则自动拉回 4 层排障日志）

@@ -79,10 +79,11 @@ rd08_setup_isolated_overlay() {
 		return 0
 	fi
 
-	# Resolve the volume by NAME ("data", override via RD08_UBI_VOL) rather than
-	# assuming volume index 0 -- the stock "other" UBI also holds the encrypted
-	# "other.vol" container, and mounting the wrong volume must never happen.
-	# Fall back to _0 only if no named volume matches (legacy behaviour).
+	# Resolve the volume strictly by NAME ("data", override via RD08_UBI_VOL)
+	# rather than assuming volume index 0 -- the stock "other" UBI also holds
+	# the encrypted "other.vol" container, and mounting an unknown volume must
+	# never happen. If the named volume is missing, keep /etc ephemeral so
+	# rd08-healthcheck rolls back cleanly instead of touching the wrong volume.
 	ubi_vol=""
 	for v in /sys/class/ubi/${ubi_dev}_[0-9]*; do
 		[ -f "$v/name" ] || continue
@@ -92,13 +93,8 @@ rd08_setup_isolated_overlay() {
 		fi
 	done
 	if [ -z "$ubi_vol" ]; then
-		if [ -e "/dev/${ubi_dev}_0" ]; then
-			echo "[rd08-preinit] WARN: no UBI volume named '${RD08_UBI_VOL:-data}'; falling back to ${ubi_dev}_0" > /dev/kmsg
-			ubi_vol="/dev/${ubi_dev}_0"
-		else
-			echo "[rd08-preinit] WARN: UBI volume for mtd$mtd_idx missing; using ephemeral tmpfs" > /dev/kmsg
-			return 0
-		fi
+		echo "[rd08-preinit] WARN: no UBI volume named '${RD08_UBI_VOL:-data}' on $ubi_dev (mtd$mtd_idx); refusing blind _0 fallback, using ephemeral tmpfs" > /dev/kmsg
+		return 0
 	fi
 
 	if ! mount -t ubifs "$ubi_vol" "$mnt_point" >/dev/kmsg 2>&1; then

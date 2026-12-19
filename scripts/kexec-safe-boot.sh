@@ -9,7 +9,9 @@ TRIAL_FLAG="$STATE_DIR/kexec_trial"
 AUTO_ENABLED_FLAG="$STATE_DIR/auto_boot_enabled"
 AUTO_DISABLED_FLAG="$STATE_DIR/auto_boot_disabled"
 LAST_BOOT_LOG="$STATE_DIR/last_boot.log"
+LAST_TRACE_PA_FILE="$STATE_DIR/last_trace_pa"
 WDT_CANARY_FLAG="$STATE_DIR/wdt_canary"
+WDT_CANARY_META="$STATE_DIR/wdt_canary.meta"
 KEXEC_DEV="${KEXEC_DEV:-/dev/rd08_kexec}"
 WDT_SEC="${WDT_SEC:-30}"
 GRACE_SEC="${GRACE_SEC:-20}"
@@ -116,12 +118,17 @@ on_exit_check() {
 # this shell is killed (-9) or wedged. Covers the window where a quiesce step
 # sleeps and the stock kernel keeps petting the HW WDT (the Trial #2 class of
 # hang). A successful kexec tears down this whole kernel, so the timer vanishes.
+# The dead-man fires only when something already wedged, so it must not block
+# on the thing that wedged: sync runs in the background with a 5 s budget (a
+# UBIFS/flash stall leaves it in D state forever), then sysrq-b restarts
+# without device_shutdown(). `reboot -f -n` is the fallback; plain
+# `reboot -f` would sync() again (BusyBox skips that only with -n).
 start_deadman() {
 	[ "$DEADMAN_SEC" -gt 0 ] 2>/dev/null || return 0
 	if command -v setsid >/dev/null 2>&1; then
-		setsid sh -c "sleep $DEADMAN_SEC; echo b > /proc/sysrq-trigger 2>/dev/null; reboot -f" </dev/null >/dev/null 2>&1 &
+		setsid sh -c "sleep $DEADMAN_SEC; sync & sleep 5; echo b > /proc/sysrq-trigger 2>/dev/null; sleep 2; reboot -f -n" </dev/null >/dev/null 2>&1 &
 	else
-		( sleep "$DEADMAN_SEC"; echo b > /proc/sysrq-trigger 2>/dev/null; reboot -f ) </dev/null >/dev/null 2>&1 &
+		( sleep "$DEADMAN_SEC"; sync & sleep 5; echo b > /proc/sysrq-trigger 2>/dev/null; sleep 2; reboot -f -n ) </dev/null >/dev/null 2>&1 &
 	fi
 	DEADMAN_PID="$!"
 	DEADMAN_T0="$(uptime_s)"
@@ -184,7 +191,6 @@ cmd_test_persist() {
 	local dumper="$BOOT_DIR/ramoops-dump"
 	local ko="$BOOT_DIR/rd08_kexec.ko"
 	local loaded_here=0
-	local rc_low=0
 	local rc_trace=0
 	local rc_ramoops=0
 
@@ -201,11 +207,8 @@ cmd_test_persist() {
 		return 1
 	fi
 
-	"$dumper" --kexec-dev /dev/rd08_kexec --addr 0x57f00000 --dump-trace || rc_low=$?
-	if [ "$rc_low" -eq 0 ] || [ "$rc_low" -eq 3 ]; then
-		"$dumper" --kexec-dev /dev/rd08_kexec --dump-trace || rc_trace=$?
-	fi
-	if { [ "$rc_low" -eq 0 ] || [ "$rc_low" -eq 3 ]; } && { [ "$rc_trace" -eq 0 ] || [ "$rc_trace" -eq 3 ]; }; then
+	"$dumper" --kexec-dev /dev/rd08_kexec --dump-trace || rc_trace=$?
+	if [ "$rc_trace" -eq 0 ] || [ "$rc_trace" -eq 3 ]; then
 		"$dumper" --kexec-dev /dev/rd08_kexec || rc_ramoops=$?
 	fi
 
@@ -213,10 +216,6 @@ cmd_test_persist() {
 		rmmod rd08_kexec 2>/dev/null || true
 	fi
 
-	if [ "$rc_low" -ne 0 ] && [ "$rc_low" -ne 3 ]; then
-		echo "ERROR: kernel-assisted low trace (0x57f00000) readback failed (rc=$rc_low)" >&2
-		return 1
-	fi
 	if [ "$rc_trace" -ne 0 ] && [ "$rc_trace" -ne 3 ]; then
 		echo "ERROR: kernel-assisted trace (0x7e100000) readback failed (rc=$rc_trace)" >&2
 		return 1
@@ -226,7 +225,7 @@ cmd_test_persist() {
 		return 1
 	fi
 
-	log "Kernel-assisted diagnostic RAM readback verified (0x57f00000 low trace + 0x7e000000 ramoops + 0x7e100000 trace via /dev/rd08_kexec; live RAM untouched)."
+	log "Kernel-assisted diagnostic RAM readback verified (0x7e000000 ramoops + 0x7e100000 legacy trace via /dev/rd08_kexec; live RAM untouched)."
 }
 
 prepare_kernel_image() {
@@ -288,15 +287,16 @@ current_boot_id() {
 }
 
 # WDT bite canary: wedge stock the way EXEC leaves it after `msr daifset`
-# (IRQs masked, CPU0 only, nobody petting) and let the KPSS WDT bite. PASS =
-# the board resets and STOCK boots by itself. FAIL = it never comes back (stuck
-# in Qualcomm download/crashdump mode -> power-cycle) or no bite at all. The
-# rollback design depends on PASS, so run this before the first boot-once.
+# (IRQs masked, CPU0 only, nobody petting) and let the KPSS WDT bite.
+# Stock 5.4 exposes no hardware reset-reason register, so the best obtainable
+# result from `wdt-canary-result` is INCONCLUSIVE (rc=2) with trace_preserved=yes.
+# FAIL (rc=1, no bite) or never returning (stuck in Qualcomm download/crashdump
+# mode -> power-cycle) means the rollback net is broken: do NOT run boot-once.
 cmd_wdt_canary() {
 	local sec="${1:-10}"
 	local loader="$BOOT_DIR/rd08-kexec-load"
 	local ko="$BOOT_DIR/rd08_kexec.ko"
-	local rc=0
+	local loaded_here=0 rc=0 knob saved_knobs="" orig_val
 
 	case "$sec" in
 		''|*[!0-9]*) echo "ERROR: bite seconds must be a number (5..30)" >&2; return 2 ;;
@@ -310,43 +310,91 @@ cmd_wdt_canary() {
 	mkdir -p "$STATE_DIR"
 	if ! lsmod 2>/dev/null | grep -q '^rd08_kexec '; then
 		insmod "$ko" || return 1
+		loaded_here=1
 	fi
-	[ -c "$KEXEC_DEV" ] || { echo "ERROR: $KEXEC_DEV missing after insmod" >&2; return 1; }
+	if [ ! -c "$KEXEC_DEV" ]; then
+		[ "$loaded_here" = "1" ] && rmmod rd08_kexec 2>/dev/null || true
+		echo "ERROR: $KEXEC_DEV missing after insmod" >&2
+		return 1
+	fi
 
-	# A no-bite timeout keeps IRQs masked for bite+10s. Keep the stock lockup
-	# detectors from turning that into a panic reboot that would look like a PASS.
+	# A no-bite timeout keeps IRQs masked for bite+10s. Save & silence any
+	# stock lockup-panic sysctls so a no-bite stall doesn't panic-reboot.
 	for knob in softlockup_panic hung_task_panic panic_on_rcu_stall; do
-		[ -w "/proc/sys/kernel/$knob" ] && echo 0 > "/proc/sys/kernel/$knob" 2>/dev/null || true
+		if [ -w "/proc/sys/kernel/$knob" ]; then
+			orig_val="$(cat "/proc/sys/kernel/$knob" 2>/dev/null || true)"
+			[ -n "$orig_val" ] && saved_knobs="$saved_knobs ${knob}=${orig_val}"
+			echo 0 > "/proc/sys/kernel/$knob" 2>/dev/null || true
+		fi
 	done
+
+	rm -f "$WDT_CANARY_META"
 	echo "armed $(date +%s) boot_id=$(current_boot_id) bite=${sec}s" > "$WDT_CANARY_FLAG"
 	sync
-	log "WDT canary: masking IRQs on CPU0 and letting the KPSS WDT bite in ${sec}s."
-	log "  PASS: the board resets and STOCK boots by itself -> then run: $0 wdt-canary-result"
-	log "  FAIL: no stock boot within ~3 min (download mode) -> power-cycle; do NOT boot-once"
+	log "WDT canary: allocating owned trace page, masking IRQs on CPU0, and letting KPSS WDT bite in ${sec}s."
+	log "  Expected: a warm reset into STOCK, then run: $0 wdt-canary-result"
+	log "    (best obtainable result: INCONCLUSIVE rc=2 with trace_preserved=yes; stock 5.4 cannot report the reset source)"
+	log "  Do NOT boot-once if no bite arrives (FAIL) or the router never comes back (download mode -> power-cycle)"
 	sync
-	"$loader" --wdt-canary "$sec" || rc=$?
-	# Only reached when no bite happened.
-	echo "returned rc=$rc $(date +%s)" >> "$WDT_CANARY_FLAG"
+	"$loader" --wdt-canary "$sec" --canary-file "$WDT_CANARY_META" || rc=$?
+
+	# Only reached when no reset happened: restore sysctls and unload module if we loaded it.
+	for kv in $saved_knobs; do
+		knob="${kv%%=*}"
+		orig_val="${kv#*=}"
+		[ -w "/proc/sys/kernel/$knob" ] && echo "$orig_val" > "/proc/sys/kernel/$knob" 2>/dev/null || true
+	done
+	if [ "$rc" -eq 4 ]; then
+		echo "returned-no-bite rc=$rc $(date +%s)" >> "$WDT_CANARY_FLAG"
+		log "WDT canary FAILED: WDT was armed but no bite arrived (rc=$rc)."
+	else
+		echo "returned-pre-arm rc=$rc $(date +%s)" >> "$WDT_CANARY_FLAG"
+		log "WDT canary ERROR: aborted before arming WDT (rc=$rc)."
+	fi
 	sync
-	log "WDT canary FAILED: the loader returned (rc=$rc) without a reset."
 	dmesg | grep 'rd08_kexec' | tail -n 5 || true
+	[ "$loaded_here" = "1" ] && rmmod rd08_kexec 2>/dev/null || true
 	return 1
+}
+
+# canary_stamp_ok <ramoops-dump --dump-trace output> <meta stamp> <armed ts>:
+# true if the record is a WDT_CANARY whose stamp is this canary's.
+canary_stamp_ok() {
+	local out="$1" stamp="$2" armed="$3" ts
+	echo "$out" | grep -q 'WDT_CANARY' || return 1
+	ts="$(echo "$out" | sed -n 's/.*canary_ts *: *\([0-9][0-9]*\).*/\1/p' | head -n 1)"
+	[ -n "$ts" ] || return 1
+	if [ -n "$stamp" ]; then
+		[ "$ts" = "$stamp" ]
+	else
+		[ -n "$armed" ] && [ "$ts" -ge "$armed" ] 2>/dev/null && [ "$((ts - armed))" -le 120 ]
+	fi
 }
 
 cmd_wdt_canary_result() {
 	local dumper="$BOOT_DIR/ramoops-dump"
 	local ko="$BOOT_DIR/rd08_kexec.ko"
-	local loaded_here=0 out="" armed_boot="" armed_ts="" ts="" verdict="" now_boot
+	local loaded_here=0 out_owned="" armed_boot="" armed_ts="" meta_pa="" meta_stamp="" verdict="" now_boot
+	local owned_ok=no
 
 	if [ ! -f "$WDT_CANARY_FLAG" ]; then
 		echo "No pending WDT canary ($WDT_CANARY_FLAG missing)." >&2
 		return 1
 	fi
 	cat "$WDT_CANARY_FLAG"
+	[ -f "$WDT_CANARY_META" ] && cat "$WDT_CANARY_META"
+	if grep -q '^returned-pre-arm' "$WDT_CANARY_FLAG"; then
+		echo "RESULT: ERROR (not armed) - loader aborted before arming the KPSS WDT; fix setup error and retry."
+		mv "$WDT_CANARY_FLAG" "$WDT_CANARY_FLAG.done" 2>/dev/null || true
+		echo "result ERROR-not-armed $(date +%s)" >> "$WDT_CANARY_FLAG.done" 2>/dev/null || true
+		rm -f "$WDT_CANARY_META"
+		return 1
+	fi
 	if grep -q '^returned' "$WDT_CANARY_FLAG"; then
-		echo "RESULT: FAIL - no WDT bite (the loader returned). The HW WDT rollback net is NOT effective."
+		echo "RESULT: FAIL - no WDT bite (the loader returned after timeout). The HW WDT rollback net is NOT effective."
 		mv "$WDT_CANARY_FLAG" "$WDT_CANARY_FLAG.done" 2>/dev/null || true
 		echo "result FAIL-no-bite $(date +%s)" >> "$WDT_CANARY_FLAG.done" 2>/dev/null || true
+		rm -f "$WDT_CANARY_META"
 		return 1
 	fi
 	armed_boot="$(sed -n 's/.*boot_id=\([^ ]*\).*/\1/p' "$WDT_CANARY_FLAG" | head -n 1)"
@@ -357,32 +405,49 @@ cmd_wdt_canary_result() {
 		return 1
 	fi
 
-	if [ -x "$dumper" ] && [ -f "$ko" ]; then
+	if [ -f "$WDT_CANARY_META" ]; then
+		meta_pa="$(sed -n 's/.*trace_pa=\(0x[0-9a-fA-F][0-9a-fA-F]*\).*/\1/p' "$WDT_CANARY_META" | head -n 1)"
+		meta_stamp="$(sed -n 's/.*stamp=\([0-9][0-9]*\).*/\1/p' "$WDT_CANARY_META" | head -n 1)"
+	fi
+
+	# The module stamps ONLY its legitimately allocated owned page (never
+	# unowned fixed RAM). Read it back via RD08_KEXEC_IOC_READ_DIAG.
+	if [ -x "$dumper" ] && [ -f "$ko" ] && [ -n "$meta_pa" ]; then
 		if ! lsmod 2>/dev/null | grep -q '^rd08_kexec '; then
 			insmod "$ko" 2>/dev/null && loaded_here=1 || true
 		fi
-		out="$("$dumper" --kexec-dev "$KEXEC_DEV" --addr 0x57f00000 --dump-trace 2>&1)" || true
-		echo "$out"
+		out_owned="$("$dumper" --kexec-dev "$KEXEC_DEV" --addr "$meta_pa" --dump-trace 2>&1)" || true
+		echo "--- owned page $meta_pa ---"
+		echo "$out_owned"
 		[ "$loaded_here" = "1" ] && rmmod rd08_kexec 2>/dev/null || true
 	fi
+	[ -n "$meta_pa" ] && canary_stamp_ok "$out_owned" "$meta_stamp" "$armed_ts" && owned_ok=yes
 
-	ts="$(echo "$out" | sed -n 's/.*canary_ts *: *\([0-9][0-9]*\).*/\1/p' | head -n 1)"
-	if echo "$out" | grep -q 'WDT_CANARY' && [ -n "$ts" ] && [ -n "$armed_ts" ] &&
-	   [ "$ts" -ge "$armed_ts" ] 2>/dev/null && [ "$((ts - armed_ts))" -le 120 ]; then
-		verdict="PASS"
-		echo "RESULT: PASS - a KPSS WDT bite with IRQs masked reset the board back into stock ($(uname -r))."
-		echo "        Low flight-recorder page 0x57f00000 SURVIVED the reset (stamp $ts)."
-	else
-		verdict="PASS-unconfirmed"
-		echo "RESULT: PASS (unconfirmed) - the board rebooted into stock ($(uname -r)), but the canary"
-		echo "        stamp at 0x57f00000 did not survive, so a reset from another source cannot be fully"
-		echo "        excluded (lockup panics were disabled first, so a WDT reset is most likely)."
-		echo "        Either way the low flight recorder cannot be relied on across a WDT reset."
+	# Report the three facts independently. Stock 5.4 exposes no hardware
+	# reset-reason register, so wdt_bite_confirmed is ALWAYS inconclusive and
+	# this command NEVER emits PASS / exit 0 as an automated safety gate.
+	echo "CHECK: rebooted=yes (boot_id changed)"
+	if [ "$owned_ok" = "yes" ]; then
+		verdict="INCONCLUSIVE-warm-reset"
+		echo "CHECK: trace_preserved=yes owned=${meta_pa:-none} stamp=${meta_stamp:-unknown}"
+		echo "CHECK: wdt_bite_confirmed=inconclusive (stock 5.4 exposes no hardware reset-reason register)"
+		echo "RESULT: INCONCLUSIVE (warm reset after WDT arm observed; hardware reset source unverified) - board rebooted into stock ($(uname -r)) with owned post-arm stamp intact, but cannot prove reset source was KPSS WDT bite."
+		mv "$WDT_CANARY_FLAG" "$WDT_CANARY_FLAG.done" 2>/dev/null || true
+		echo "result $verdict $(date +%s)" >> "$WDT_CANARY_FLAG.done" 2>/dev/null || true
+		rm -f "$WDT_CANARY_META"
+		sync
+		return 2
 	fi
+
+	verdict="INCONCLUSIVE-no-trace"
+	echo "CHECK: trace_preserved=no (owned page ${meta_pa:-unknown} did not retain a matching WDT_CANARY stamp)"
+	echo "CHECK: wdt_bite_confirmed=inconclusive (stock 5.4 exposes no hardware reset-reason register; cannot distinguish from cold power-cycle)"
+	echo "RESULT: INCONCLUSIVE (rebooted, trace not preserved) - board rebooted into stock ($(uname -r)), but no post-arm trace proof survived."
 	mv "$WDT_CANARY_FLAG" "$WDT_CANARY_FLAG.done" 2>/dev/null || true
 	echo "result $verdict $(date +%s)" >> "$WDT_CANARY_FLAG.done" 2>/dev/null || true
+	rm -f "$WDT_CANARY_META"
 	sync
-	return 0
+	return 4
 }
 
 rmmod_list() {
@@ -415,25 +480,40 @@ quiesce_stock_services() {
 		ip link set "$iface" down 2>/dev/null || true
 	done
 
-	# Order matters. Unload the Wi-Fi host drivers FIRST: their own remove path
-	# shuts the firmware down cleanly. Stopping Q6 underneath a still-bound
-	# driver looks like a firmware crash to it (SSR / ramdump / panic).
+	# Order matters (verified against live stock 5.4.213 lsmod dependency graph,
+	# docs/REVIEW2_FOLLOWUP_EVIDENCE.md §4). Unload Wi-Fi leaf holders FIRST
+	# (monitor, smart_antenna, telemetry_agent, ath_pktlog hold wifi_3_0/qca_ol/
+	# umac/qdf) so host drivers shut firmware down cleanly before remoteproc stop.
 	if [ "$SKIP_RMMOD" = "1" ]; then
 		log "Skipping NSS/Wi-Fi rmmod (--no-rmmod active)."
 	else
-		rmmod_list ecm_wifi_plugin ecm emesh_sp qca_nss_sfe \
-			wifi_3_0 qca_ol qca_spectral umac qdf ath_pktlog ipq_cnss2
+		rmmod_list ecm_wifi_plugin ecm emesh_sp qca_mcs qca_nss_sfe \
+			monitor smart_antenna telemetry_agent ath_pktlog \
+			wifi_3_0 qca_ol qca_spectral umac qdf ipq_cnss2
 	fi
 
-	# Quiesce the QCN9224 PCIe radios: remove the endpoints so no card keeps
-	# DMAing into soon-to-be-reused RAM. 6.18 re-enumerates and PERST-resets them.
-	log "PCIe endpoints before teardown: $(lspci 2>/dev/null | tr '\n' ';' || echo 'n/a')"
+	# Quiesce the QCN9224 PCIe radio (0001:01:00.0, 0x17cb:0x1109, class 0x028000,
+	# driver cnss_pci). Stock firmware has no `lspci`, so enumerate sysfs directly,
+	# unbind the PCI driver if still bound, then remove the endpoint so it cannot
+	# DMA into soon-to-be-reused RAM. 6.18 re-enumerates and PERST-resets it.
 	for dev in /sys/bus/pci/devices/*; do
-		[ -e "$dev/remove" ] || continue
-		[ -e "$dev/class" ] || continue
-		# 0x028000 = network controller; only touch wireless endpoints, not the root port
-		case "$(cat "$dev/class" 2>/dev/null)" in
-			0x0280*) log "removing PCIe wifi endpoint $(basename "$dev")"; echo 1 > "$dev/remove" 2>/dev/null || true ;;
+		[ -d "$dev" ] || continue
+		dev_id="$(basename "$dev")"
+		dev_ven="$(cat "$dev/vendor" 2>/dev/null || echo '?')"
+		dev_pid="$(cat "$dev/device" 2>/dev/null || echo '?')"
+		dev_cls="$(cat "$dev/class" 2>/dev/null || echo '?')"
+		log "PCIe device $dev_id vendor=$dev_ven device=$dev_pid class=$dev_cls"
+		case "$dev_cls|$dev_ven:$dev_pid" in
+			0x0280*|*"|0x17cb:0x1109")
+				if [ -e "$dev/driver/unbind" ]; then
+					log "unbinding PCIe wifi endpoint $dev_id"
+					echo "$dev_id" > "$dev/driver/unbind" 2>/dev/null || true
+				fi
+				if [ -e "$dev/remove" ]; then
+					log "removing PCIe wifi endpoint $dev_id"
+					echo 1 > "$dev/remove" 2>/dev/null || true
+				fi
+				;;
 		esac
 	done
 
@@ -461,12 +541,14 @@ quiesce_stock_services() {
 	sleep 1
 
 	if [ "$SKIP_RMMOD" != "1" ]; then
-		# NSS/PPE data plane last (nothing above depends on it any more)
-		rmmod_list qca_nss_ppe_bridge_mgr qca_nss_ppe_pppoe_mgr qca_nss_ppe_tun \
-			qca_nss_ppe_tunipip6 qca_nss_ppe_vlan qca_nss_ppe_vp \
-			qca_nss_ppe_gretap qca_nss_ppe_lag qca_nss_ppe_mapt \
-			qca_nss_ppe_vxlanmgr qca_nss_ppe_rule qca_nss_ppe_ds \
-			qca_nss_ppe qca_nss_dp qca_ssdk
+		# NSS/PPE data plane last, strict leaf-first topological order from live
+		# lsmod: bridge_mgr/lag -> vlan; tunipip6/gretap/mapt/vxlanmgr -> tun;
+		# ds -> vp -> dp -> ppe -> ssdk.
+		rmmod_list qca_nss_ppe_bridge_mgr qca_nss_ppe_lag qca_nss_ppe_vlan \
+			qca_nss_ppe_pppoe_mgr qca_nss_ppe_tunipip6 qca_nss_ppe_gretap \
+			qca_nss_ppe_mapt qca_nss_ppe_vxlanmgr qca_nss_ppe_tun \
+			qca_nss_ppe_ds qca_nss_ppe_vp qca_nss_ppe_rule \
+			qca_nss_eip qca_nss_macsec qca_nss_dp qca_nss_ppe qca_ssdk
 	fi
 	log "lsmod after quiesce: $(lsmod 2>/dev/null | awk 'NR>1{print $1}' | tr '\n' ' ')"
 }
@@ -492,6 +574,7 @@ cmd_boot_once() {
 
 	if [ -d "$STATE_DIR" ] || mkdir -p "$STATE_DIR" 2>/dev/null; then
 		echo "=== Stage-1 kexec attempt at $(date 2>/dev/null || date +%s) ===" > "$LAST_BOOT_LOG" 2>/dev/null || true
+		rm -f "$LAST_TRACE_PA_FILE"
 	fi
 
 	# Phase 1: Non-destructive preflight checks BEFORE touching stock network/services
@@ -547,11 +630,13 @@ cmd_boot_once() {
 		# shellcheck disable=SC2086
 		"$loader" --kernel "$KERNEL_RAW" --dtb "$DTB_FILE" \
 			--initrd "$INITRD_FILE" --cmdline "$CMDLINE_DEFAULT" \
-			--wdt-sec "$WDT_SEC" $EXTRA_LOAD_ARGS --exec >> "$LAST_BOOT_LOG" 2>&1 || return 1
+			--wdt-sec "$WDT_SEC" --trace-pa-file "$LAST_TRACE_PA_FILE" \
+			$EXTRA_LOAD_ARGS --exec >> "$LAST_BOOT_LOG" 2>&1 || return 1
 	else
 		# shellcheck disable=SC2086
 		"$loader" --kernel "$KERNEL_RAW" --dtb "$DTB_FILE" \
 			--cmdline "$CMDLINE_DEFAULT" --wdt-sec "$WDT_SEC" \
+			--trace-pa-file "$LAST_TRACE_PA_FILE" \
 			$EXTRA_LOAD_ARGS --exec >> "$LAST_BOOT_LOG" 2>&1 || return 1
 	fi
 
@@ -630,7 +715,7 @@ cmd_disable_auto() {
 cmd_dump_log() {
 	local dumper="$BOOT_DIR/ramoops-dump"
 	local ko="$BOOT_DIR/rd08_kexec.ko"
-	local loaded_here=0
+	local loaded_here=0 meta_line="" saved_trace_pa="" saved_attempt_id="" trace_src="" owned_out="" trace_attempt_id=""
 
 	if [ ! -c /dev/rd08_kexec ] && [ -f "$ko" ]; then
 		if ! lsmod 2>/dev/null | grep -q '^rd08_kexec '; then
@@ -639,11 +724,55 @@ cmd_dump_log() {
 	fi
 
 	echo "================================================================"
-	echo "1. KEXEC FLIGHT RECORDER (0x57f00000 primary / 0x7e100000 fallback)"
+	echo "1. KEXEC FLIGHT RECORDER (owned last_trace_pa / 0x7e100000 legacy)"
 	echo "================================================================"
 	if [ -x "$dumper" ]; then
-		"$dumper" --addr 0x57f00000 --dump-trace || true
-		"$dumper" --dump-trace || true
+		if [ -f "$LAST_TRACE_PA_FILE" ]; then
+			meta_line="$(head -n 1 "$LAST_TRACE_PA_FILE" 2>/dev/null | tr -d '\r\n')"
+			saved_trace_pa="$(echo "$meta_line" | sed -n 's/.*trace_pa=\(0x[0-9a-fA-F][0-9a-fA-F]*\).*/\1/p')"
+			saved_attempt_id="$(echo "$meta_line" | sed -n 's/.*attempt_id=\(0x[0-9a-fA-F][0-9a-fA-F]*\).*/\1/p')"
+			if [ -z "$saved_trace_pa" ]; then
+				case "$meta_line" in
+					0x*) saved_trace_pa="$(echo "$meta_line" | awk '{print $1}')" ;;
+				esac
+			fi
+			[ -n "$saved_trace_pa" ] && trace_src="last_trace_pa"
+		fi
+		# Trusted fallback: boot-once truncates $LAST_BOOT_LOG at the start of every
+		# attempt. If $LAST_TRACE_PA_FILE is absent (e.g. --allow-trace-file-fail),
+		# recover BOTH trace_pa and attempt_id together from the current attempt's log.
+		if [ -z "$saved_trace_pa" ] && [ -f "$LAST_BOOT_LOG" ]; then
+			meta_line="$(grep 'module-owned PA 0x.*attempt_id=0x' "$LAST_BOOT_LOG" 2>/dev/null | tail -n 1 | tr -d '\r\n')"
+			if [ -n "$meta_line" ]; then
+				local rec_pa rec_id
+				rec_pa="$(echo "$meta_line" | sed -n 's/.*module-owned PA \(0x[0-9a-fA-F][0-9a-fA-F]*\).*/\1/p')"
+				rec_id="$(echo "$meta_line" | sed -n 's/.*attempt_id=\(0x[0-9a-fA-F][0-9a-fA-F]*\).*/\1/p')"
+				if [ -n "$rec_pa" ] && [ -n "$rec_id" ]; then
+					saved_trace_pa="$rec_pa"
+					saved_attempt_id="$rec_id"
+					trace_src="last_boot.log"
+				fi
+			fi
+		fi
+		if [ -n "$saved_trace_pa" ]; then
+			echo "--- owned page $saved_trace_pa (source=$trace_src expected attempt_id=${saved_attempt_id:-none}) ---"
+			owned_out="$("$dumper" --kexec-dev "$KEXEC_DEV" --addr "$saved_trace_pa" --dump-trace 2>&1)" || true
+			echo "$owned_out"
+			trace_attempt_id="$(echo "$owned_out" | sed -n 's/.*attempt_id *: *\(0x[0-9a-fA-F]*\).*/\1/p' | head -n 1)"
+			if [ -n "$saved_attempt_id" ]; then
+				if [ -n "$trace_attempt_id" ] && [ "$trace_attempt_id" = "$saved_attempt_id" ]; then
+					echo "attempt_id: MATCH ($saved_attempt_id) - record belongs to the last EXEC attempt"
+				elif [ -n "$trace_attempt_id" ]; then
+					echo "attempt_id: STALE (trace=$trace_attempt_id != expected=$saved_attempt_id) - record is from an older attempt"
+				else
+					echo "attempt_id: MISSING (expected=$saved_attempt_id; owned trace page overwritten or not stamped)"
+				fi
+			fi
+		else
+			echo "(no last_trace_pa recorded)"
+		fi
+		echo "--- legacy page 0x7e100000 ---"
+		"$dumper" --kexec-dev "$KEXEC_DEV" --dump-trace || true
 	else
 		echo "(missing $dumper)"
 	fi

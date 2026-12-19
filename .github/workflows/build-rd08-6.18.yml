@@ -100,7 +100,7 @@ jobs:
         run: |
           mkdir -p bundle/openwrt-boot
           cp -f dist/abi_test.ko dist/rd08_kexec.ko dist/rd08-kexec-load dist/ramoops-dump \
-            scripts/kexec-safe-boot.sh bundle/openwrt-boot/
+            scripts/kexec-safe-boot.sh scripts/seed-stock-config.sh bundle/openwrt-boot/
           KDIR=$(echo /mnt/wrt/build_dir/target-aarch64_cortex-a53_musl/linux-qualcommbe_ipq53xx)
           IMAGE_IN="$KDIR/Image-initramfs"
           [ -f "$IMAGE_IN" ] || IMAGE_IN="$KDIR/Image"
