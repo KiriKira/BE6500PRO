@@ -4,6 +4,8 @@
 > 本文只提出**猜想与核实方法**，不改动任何现有代码，也不假设现有实现有 bug——每条都标了「如何证伪」。
 > 配套证据见 [UBOOT_REVERSE_ENGINEERING.md](UBOOT_REVERSE_ENGINEERING.md)。
 
+> **第二轮 review 更正（2026-12-19）**：R2 结论**撤回**（loader 的 `ensure_single_cpu0()` 已在 EXEC 前经 CPU hotplug 下线 cpu1..7 并校验 `online=="0"`；原建议的 `smp_send_stop()` 是 crash 路径、反而有害）；R4 时间预算说法**收回**（30 s 只约束 6.18 `qcom_wdt` probe，与 initramfs/overlay/uci 无关，也不应建议 disable WDT）；R5 **降级**（`0x484ef000` 是 U-Boot 的 FDT 工作区、`0x40ac0000` 是原厂内核保留，Stage-2 加载在 `0x58000000`，均不涉及）。R1/R3/R4/R8 已在 PR #2 修复。
+
 ---
 
 ## 0. 摘要
@@ -127,13 +129,13 @@ CONFIG_ARM_PSCI_CPUIDLE is not set
 
 ---
 
-## R5. 原厂 `/memreserve` 与低端 reserved 丢失
+## R5. 原厂 `/memreserve` 与低端 reserved 丢失（⚠ 已降级，第二轮 review）
 
 **逆向依据**：原厂 FDT 的 `/memreserve` 只有一项 `0x484ef000 + 0xe000`（28 KB），`/proc/iomem` 也显示 `484ef000-484fcfff : reserved`；另有 `40ac0000-40b4ffff : reserved`（576 KB）。
 
 **含义**：`0x484ef000` 紧贴 `fdt_high=0x48500000`，是 U-Boot 处理 FDT 时的工作区。Stage-2 若不保留它，理论上可能踩到 U-Boot 留下的残留数据。
 
-**风险评估**：实际危害低（Stage-2 不再使用 U-Boot 的 FDT 工作区），但成本几乎为零，建议顺手加进保留表，避免以后排查时混淆。
+**风险评估**：实际危害低，第二轮 review 判断可**降级**——`0x484ef000` 是 U-Boot 给原厂内核放 FDT 的工作区、`0x40ac0000` 是原厂内核自己的保留区，Stage-2 加载在 `0x58000000`，都不涉及。保留在表里成本为零，但已不再是必须动作。
 
 ---
 
@@ -192,29 +194,13 @@ Stage-2 可用安全窗口（扣除上述保留后）与原仓库 `0x56300000-0x
 > 核对对象：`kmod/rd08_kexec.c`（792 行）、`kmod/arm64_trampoline.S`（139 行）、`scripts/kexec-safe-boot.sh`。
 > 只读审阅，未修改代码。以下结论均为代码事实 + 设备实测，可逐条复现。
 
-### R2 — **已确认缺失：secondary cores 完全没停**
+### R2 — ⚠ 已撤回（第二轮 review 更正）
 
-`handle_exec()` 的跳转前序列（L553–L607）：
+第二轮 review 指出该结论不成立：`tools/rd08-kexec-load.c` 的 `ensure_single_cpu0()` 在 `EXEC` 之前就对 `cpu1..7/online` 写 `0` 并回读确认 `online == "0"`（CPU hotplug / PSCI CPU_OFF），模块侧还会检查 `__cpu_online_mask`。secondary cores 已被下线，不是「没停」。
 
-```
-device_shutdown()            → syscore_shutdown()
-→ KPSS WDT re-arm            → msr daifset, #0xf        ← 只 mask 本核
-→ gic_cpu_if_down(0)         ← 只关本核 CPU interface
-→ flush staging 页           → 改 TTBR0_EL1 / TCR_EL1
-→ 跳 trampoline
-```
+误判原因：我只搜了 `kmod/rd08_kexec.c` 与 `scripts/kexec-safe-boot.sh`，漏了 `tools/rd08-kexec-load.c`。另外 `smp_send_stop()` 是 crash kexec 的路径，副核会在旧内核里关中断空转，而它们所在内存马上要被新内核覆盖——按原建议改反而有害。主线普通 kexec 走的是 `smp_shutdown_nonboot_cpus()`（hotplug），本项目已在用户态做了等价动作。
 
-代码事实：
-
-- `g_kexec.syms.smp_send_stop` 只在 `rd08_kexec_init()` 第 770 行 `kallsyms_lookup_name()` 赋了值，**全文没有任何调用点**。
-- `scripts/kexec-safe-boot.sh` 里也没有 `echo 0 > /sys/devices/system/cpu/cpuX/online` 之类的离线动作。
-- 设备实测：`/sys/devices/system/cpu/online = 0-3`，`/proc/kallsyms` 里 `smp_send_stop` 是 `T`（可解析）。
-
-后果：本核关 MMU 的同时，其余 3 个 A53 核仍在用**旧页表**（`TTBR1_EL1` 未改）、中断未 mask，继续执行调度器 / RCU 回调 / 中断处理。一旦它们访问到即将被新内核覆盖的物理页（例如 `0x58000000` 的 41 MB 镜像区），行为不可预测。
-
-**形态吻合**：这类故障是位置随机的挂死，不产生 panic，`ramoops` 里可能只有半行日志。
-
-**修法**：在 `daifset` 之前调用 `smp_send_stop()`（或逐个 `cpu_down` 并等待进入 WFI），并确认返回后再继续。ARM64 主线 `machine_kexec()` 正是这么做的。
+→ **本条撤回。**
 
 ### R3 — 部分覆盖，但设备未复位
 
@@ -222,11 +208,11 @@ device_shutdown()            → syscore_shutdown()
 
 静态无法判定 Stage-2 `ath12k` probe 时会看到什么状态——**这条只能实测**（`lspci -nn` + `dmesg | grep ath12k`）。保留在风险清单里。
 
-### R4 — WDT 是保护措施，不是缺陷
+### R4 — ⚠ 已更正：时间预算说法收回
 
-代码在 `device_shutdown()` 之后**无条件重新 arm** KPSS WDT（L567–569），超时沿用原厂 30 s。这是对的：Stage-2 若起不来，30 s 后硬复位回原厂，防砖。
+原判断「Stage-2 要在 30 s 内完成解压 + initramfs + overlay + uci」说过头了：30 s 的约束只针对 6.18 内核的 `qcom_wdt` 驱动 probe（`QCOM_WDT=y`，发现 WDT 在跑后由内核代喂，上限由 `watchdog.open_timeout` 控制），与用户态启动阶段无关。原修法建议「Stage-2 早期把 WDT disable」不应采用——会去掉回滚兜底。
 
-真正的风险是时间预算：Stage-2 要在 30 s 内完成解压 + 早期初始化 + 接管 WDT。6.18 + initramfs + overlay + uci-defaults 很可能超过。**表现与「内核挂死」完全一致**，排查时优先用飞行黑匣子（`0x57f00000`）区分。
+WDT 本身仍是正确的保护措施：代码在 `device_shutdown()` 之后无条件重新 arm KSPS WDT，超时沿用原厂 30 s。
 
 ### 新增 R8 — trampoline 的 cache 顺序可能反向覆盖新内核
 
