@@ -159,6 +159,7 @@ static long set_boot(void)
 	b.range_start = WIN_START;
 	b.range_end = WIN_END;
 	b.wdt_timeout_sec = 20;
+	b.attempt_id = 0x1122334455667788ULL;
 	return ioc(RD08_KEXEC_IOC_SET_BOOT, &b);
 }
 
@@ -287,6 +288,15 @@ int main(void)
 	memset(&st, 0, sizeof(st));
 	CHECK(ioc(RD08_KEXEC_IOC_STATUS, &st) == 0 && st.nr_segments == 1 && st.nr_pages == 6 && st.trace_pa != 0,
 	      "STATUS reports 1 segment / 6 pages + owned trace_pa=0x%llx", (unsigned long long)st.trace_pa);
+	CHECK(g_kexec.boot.attempt_id == 0x1122334455667788ULL,
+	      "SET_BOOT preserved unique attempt_id=0x%016llx",
+	      (unsigned long long)g_kexec.boot.attempt_id);
+
+	/* --- GPT Residual #1: concurrent ioctl on same fd serialized via g_ioctl_latch --- */
+	g_ioctl_latch = 1;
+	CHECK(ioc(RD08_KEXEC_IOC_STATUS, &st) == -EBUSY, "concurrent ioctl refused with -EBUSY while latch held");
+	g_ioctl_latch = 0;
+	CHECK(ioc(RD08_KEXEC_IOC_STATUS, &st) == 0, "ioctl succeeds again once latch is released");
 
 	/* --- GPT #2: kmod-dry-run must succeed with secondary CPUs online; real EXEC & WDT canary must refuse --- */
 	__cpu_online_mask = 0xfUL;

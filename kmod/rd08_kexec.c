@@ -78,12 +78,12 @@ static struct {
 static uint64_t g_sym_kexec_in_progress;
 
 /*
- * Exclusive-open latch. Staging state (g_kexec) has no lock, so a second
- * opener running mutating ioctls concurrently could corrupt it. __sync_*
- * are gcc builtins (atomic swap/release, no external kernel symbol), so this
- * stays within the freestanding ABI.
+ * Exclusive-open and ioctl serialization latches. g_kexec staging state has no
+ * kernel mutex (freestanding ABI); g_open_latch blocks a second opener, and
+ * g_ioctl_latch serializes concurrent ioctls on the same fd (e.g. dup()/threads).
  */
 static volatile int g_open_latch;
+static volatile int g_ioctl_latch;
 
 extern const uint8_t rd08_arm64_trampoline_start[];
 extern const uint8_t rd08_arm64_trampoline_end[];
@@ -159,8 +159,6 @@ static int is_safe_dst_range(uint64_t pa, uint64_t size)
 		return 0;
 	if (ranges_overlap(pa, end, RD08_RAMOOPS_ADDR, RD08_TRACE_PHYS_ADDR + RD08_TRACE_SIZE))
 		return 0;
-	if (ranges_overlap(pa, end, RD08_TRACE_LOW_PHYS_ADDR, RD08_TRACE_LOW_PHYS_ADDR + RD08_TRACE_SIZE))
-		return 0;
 	return 1;
 }
 
@@ -183,7 +181,6 @@ static void *alloc_safe_page(uint64_t avoid_start, uint64_t avoid_end, uint64_t 
 		pa = arm64_va_to_pa_hw(pg);
 		if (pa != 0 &&
 		    !ranges_overlap(pa, pa + PAGE_SIZE, RD08_RAMOOPS_ADDR, RD08_TRACE_PHYS_ADDR + RD08_TRACE_SIZE) &&
-		    !ranges_overlap(pa, pa + PAGE_SIZE, RD08_TRACE_LOW_PHYS_ADDR, RD08_TRACE_LOW_PHYS_ADDR + RD08_TRACE_SIZE) &&
 		    !(avoid_end > avoid_start && ranges_overlap(pa, pa + PAGE_SIZE, avoid_start, avoid_end))) {
 			chosen = pg;
 			break;
@@ -265,8 +262,10 @@ static void kexec_reset_state(void)
 
 static int ensure_owned_trace_page(uint64_t avoid_start, uint64_t avoid_end)
 {
-	void *pg;
-	uint64_t pa = 0;
+	void *best_pg = NULL;
+	uint64_t best_pa = 0;
+	void *extra_list = NULL;
+	int i;
 
 	if (g_kexec.trace_va &&
 	    !(avoid_end > avoid_start &&
@@ -278,12 +277,41 @@ static int ensure_owned_trace_page(uint64_t avoid_start, uint64_t avoid_end)
 		g_kexec.trace_va = NULL;
 		g_kexec.trace_pa = 0;
 	}
-	pg = alloc_safe_page(avoid_start, avoid_end, &pa);
-	if (!pg)
+
+	/*
+	 * Prefer a low-PA owned page (< 0x60000000) to maximize survival past
+	 * stock 5.4's top-down boot allocator, while strictly using memory we
+	 * legitimately own from __get_free_pages() (never unowned fixed RAM).
+	 */
+	for (i = 0; i < 32; i++) {
+		uint64_t pa = 0;
+		void *pg = alloc_safe_page(avoid_start, avoid_end, &pa);
+		if (!pg)
+			break;
+		if (!best_pg || pa < best_pa) {
+			if (best_pg) {
+				*(void **)best_pg = extra_list;
+				extra_list = best_pg;
+			}
+			best_pg = pg;
+			best_pa = pa;
+		} else {
+			*(void **)pg = extra_list;
+			extra_list = pg;
+		}
+		if (best_pa < 0x60000000ULL)
+			break;
+	}
+	while (extra_list) {
+		void *next = *(void **)extra_list;
+		free_pages((unsigned long)(uintptr_t)extra_list, 0);
+		extra_list = next;
+	}
+	if (!best_pg)
 		return -ENOMEM;
-	memset(pg, 0, PAGE_SIZE);
-	g_kexec.trace_va = pg;
-	g_kexec.trace_pa = pa;
+	memset(best_pg, 0, PAGE_SIZE);
+	g_kexec.trace_va = best_pg;
+	g_kexec.trace_pa = best_pa;
 	return 0;
 }
 
@@ -547,56 +575,6 @@ static void trace_update(struct rd08_kexec_trace *tr, uint32_t stage)
 	dsb_sy();
 }
 
-static int pa_in_fixed_trace_page(const void *va)
-{
-	uint64_t pa = arm64_va_to_pa_hw(va);
-	return pa != 0ULL && (pa & ~(PAGE_SIZE - 1ULL)) == RD08_TRACE_LOW_PHYS_ADDR;
-}
-
-/*
- * The fixed low flight-recorder page (RD08_TRACE_LOW_PHYS_ADDR, 0x57f00000).
- *
- * After a WDT rollback the record has to survive a full STOCK boot before
- * dump-log / wdt-canary-result can read it. Stock 5.4 allocates top-down at
- * boot (0x7e100000 was observed overwritten with STACK_END_MAGIC), so a low
- * page is much more likely to survive than the owned page, which the running
- * stock kernel handed us at an arbitrary address. The 6.18 DTS keeps this page
- * no-map as well.
- *
- * The page is NOT ours, so it is only written once nothing else in stock can
- * run: EXEC after device_shutdown() + syscore_shutdown() with IRQs masked on
- * the only online CPU, and the WDT canary after IRQs are masked and the WDT is
- * armed (the canary puts the original bytes back if no bite arrives). Staged
- * pages and segments never land on it (alloc_safe_page / is_safe_dst_range).
- *
- * Returns the page's linear-map VA (verified with AT S1E1R), or NULL.
- */
-static __attribute__((noinline)) struct rd08_kexec_trace *map_fixed_trace(void)
-{
-	struct rd08_kexec_trace *fx;
-	uint64_t lin_off;
-	int stack_probe = 0;
-
-	if (!g_kexec.trace_va || !g_kexec.trace_pa)
-		return NULL;
-	lin_off = (uint64_t)(uintptr_t)g_kexec.trace_va - g_kexec.trace_pa;
-	fx = (struct rd08_kexec_trace *)(uintptr_t)(RD08_TRACE_LOW_PHYS_ADDR + lin_off);
-	if (arm64_va_to_pa_hw(fx) != RD08_TRACE_LOW_PHYS_ADDR)
-		return NULL;
-	/* Never scribble over the page holding our own code, state or stack:
-	 * the caller (handle_exec / handle_wdt_canary keep running after the
-	 * switch; noinline keeps the return address inside it), trace_update,
-	 * this function. The trampoline runs from its own staged copy. */
-	if (pa_in_fixed_trace_page(__builtin_return_address(0)) ||
-	    pa_in_fixed_trace_page((const void *)(uintptr_t)&trace_update) ||
-	    pa_in_fixed_trace_page((const void *)(uintptr_t)&map_fixed_trace) ||
-	    pa_in_fixed_trace_page(&g_kexec) ||
-	    pa_in_fixed_trace_page((const uint8_t *)&g_kexec + sizeof(g_kexec) - 1U) ||
-	    pa_in_fixed_trace_page(&stack_probe))
-		return NULL;
-	return fx;
-}
-
 /*
  * Clean+invalidate every data/unified cache level up to LoC by set/way: the
  * same walk the trampoline runs with the MMU off. The WDT canary runs it once
@@ -656,7 +634,7 @@ static long handle_exec(void)
 	uint64_t pgd_idx, pmd_idx, sect_base, sect_attr;
 	uint64_t tcr, sctlr;
 	int is_dry_run = (g_kexec.boot.flags & RD08_BOOT_FLAG_DRY_RUN) != 0U;
-	struct rd08_kexec_trace *tr = NULL, *tr_owned = NULL;
+	struct rd08_kexec_trace *tr = NULL;
 	uint64_t trace_pa = 0;
 	struct rd08_alloc_node *n;
 	typedef void (*tramp_fn_t)(uint64_t copy_table_pa, uint64_t trace_pa, uint64_t entry_pa, uint64_t dtb_pa);
@@ -832,12 +810,10 @@ static long handle_exec(void)
 			       (unsigned long long)g_kexec.syms.__ioremap);
 		}
 
-		printk(KERN_INFO "rd08_kexec: dry-run cpu_online_mask=0x%lx kexec_in_progress=0x%llx owned_trace_pa=0x%llx fixed_trace_pa=0x%llx usable=%d\n",
+		printk(KERN_INFO "rd08_kexec: dry-run cpu_online_mask=0x%lx kexec_in_progress=0x%llx owned_trace_pa=0x%llx\n",
 		       (unsigned long)__cpu_online_mask,
 		       (unsigned long long)g_sym_kexec_in_progress,
-		       (unsigned long long)g_kexec.trace_pa,
-		       (unsigned long long)RD08_TRACE_LOW_PHYS_ADDR,
-		       map_fixed_trace() != NULL);
+		       (unsigned long long)g_kexec.trace_pa);
 		free_pages((unsigned long)(uintptr_t)tramp_va, 0);
 		free_pages((unsigned long)(uintptr_t)pgd_va, 0);
 		free_pages((unsigned long)(uintptr_t)pmd_va, 0);
@@ -890,10 +866,10 @@ static long handle_exec(void)
 		tr->pgd_pa = pgd_pa;
 		tr->sctlr_el1 = arm64_read_sctlr_el1();
 		tr->tcr_el1 = arm64_read_tcr_el1();
-		/* EXEC records reuse canary_ts as a session id: the owned trace PA,
-		 * which the loader also writes to last_trace_pa. dump-log matches
-		 * the two to tell this attempt from a stale record. */
-		tr->canary_ts = trace_pa;
+		/* Store the unique per-EXEC attempt_id (NOT trace_pa, which the
+		 * buddy allocator can reuse across attempts) so dump-log can
+		 * reliably distinguish this attempt from stale RAM contents. */
+		tr->canary_ts = g_kexec.boot.attempt_id;
 		trace_update(tr, RD08_STAGE_EXEC_ENTER);
 	}
 
@@ -924,26 +900,6 @@ static long handle_exec(void)
 
 	/* Mask all interrupts & disable GIC CPU interface */
 	__asm__ volatile("msr daifset, #0xf" : : : "memory");
-
-	/*
-	 * Point of no return: device_shutdown() and syscore_shutdown() are done,
-	 * IRQs are masked and this is the only online CPU. Nothing in stock can
-	 * use the fixed low page any more, so from here on (and in the
-	 * trampoline) record into it; it is the copy most likely to survive the
-	 * stock boot after a rollback. The owned page keeps getting the module's
-	 * remaining stages too.
-	 */
-	{
-		struct rd08_kexec_trace *fx = map_fixed_trace();
-
-		if (fx && tr) {
-			memcpy(fx, tr, sizeof(*fx));
-			tr_owned = tr;
-			tr = fx;
-			trace_pa = RD08_TRACE_LOW_PHYS_ADDR;
-		}
-	}
-	trace_update(tr_owned, RD08_STAGE_GIC_DOWN);
 	trace_update(tr, RD08_STAGE_GIC_DOWN);
 	if (g_kexec.syms.gic_cpu_if_down)
 		((void (*)(int))(uintptr_t)g_kexec.syms.gic_cpu_if_down)(0);
@@ -976,11 +932,6 @@ static long handle_exec(void)
 		"isb\n"
 		: : "r"(tcr) : "memory");
 
-	if (tr_owned) {
-		tr_owned->sctlr_el1 = sctlr;
-		tr_owned->tcr_el1 = tcr;
-		trace_update(tr_owned, RD08_STAGE_BRANCH_TRAMP);
-	}
 	if (tr) {
 		tr->sctlr_el1 = sctlr;
 		tr->tcr_el1 = tcr;
@@ -1003,7 +954,6 @@ static int handle_read_diag(const struct rd08_kexec_read_diag *req)
 	void *probe;
 	const uint64_t max_len = RD08_RAMOOPS_SIZE + RD08_TRACE_SIZE;
 	const uint64_t diag_hi_end = RD08_TRACE_PHYS_ADDR + RD08_TRACE_SIZE;
-	const uint64_t diag_lo_end = RD08_TRACE_LOW_PHYS_ADDR + RD08_TRACE_SIZE;
 
 	if (!req || req->size == 0 || req->size > max_len || !req->user_buf)
 		return -EINVAL;
@@ -1014,7 +964,6 @@ static int handle_read_diag(const struct rd08_kexec_read_diag *req)
 	                       req->phys_addr >= RD08_RAM_BASE && end <= RD08_RAM_END &&
 	                       ((req->phys_addr & ~(PAGE_SIZE - 1ULL)) == ((end - 1ULL) & ~(PAGE_SIZE - 1ULL))));
 	if (!((req->phys_addr >= RD08_RAMOOPS_ADDR && end <= diag_hi_end) ||
-	      (req->phys_addr >= RD08_TRACE_LOW_PHYS_ADDR && end <= diag_lo_end) ||
 	      single_ram_page))
 		return -EINVAL;
 
@@ -1069,8 +1018,7 @@ static inline uint64_t rd08_read_cntvct(void)
  */
 static long handle_wdt_canary(const struct rd08_kexec_wdt_canary *req)
 {
-	struct rd08_kexec_trace *tr = NULL, *fx = NULL;
-	struct rd08_kexec_trace fx_saved;
+	struct rd08_kexec_trace *tr = NULL;
 	uint32_t orig_en = 0, orig_sts = 0, orig_bark = 0, orig_bite = 0;
 	uint32_t bite_ticks, bark_ticks, en_after;
 	uint64_t mpidr, cntfrq, deadline, daif;
@@ -1143,37 +1091,16 @@ static long handle_wdt_canary(const struct rd08_kexec_wdt_canary *req)
 		inline_flush_dcache_range(tr, sizeof(*tr));
 		dsb_sy();
 
-		/*
-		 * Stamp the fixed low page too (IRQs masked, WDT armed, one CPU):
-		 * it is what the EXEC trampoline records into, so its survival
-		 * across this reset is the thing worth measuring. Original bytes
-		 * go back if no bite arrives.
-		 */
-		fx = map_fixed_trace();
-		if (fx) {
-			memcpy(&fx_saved, fx, sizeof(fx_saved));
-			memcpy(fx, tr, sizeof(*fx));
-			dsb_sy();
-			inline_flush_dcache_range(fx, sizeof(*fx));
-			dsb_sy();
-		}
-
 		deadline = rd08_read_cntvct() +
 			   cntfrq * (uint64_t)(req->bite_sec + RD08_WDT_CANARY_GRACE_SEC);
 		while ((int64_t)(rd08_read_cntvct() - deadline) < 0)
 			__asm__ volatile("yield" : : : "memory");
 
-		/* No bite arrived: clear our stamps / restore the borrowed bytes. */
+		/* No bite arrived: clear our owned trace stamp before returning. */
 		memset(tr, 0, sizeof(*tr));
 		dsb_sy();
 		inline_flush_dcache_range(tr, sizeof(*tr));
 		dsb_sy();
-		if (fx) {
-			memcpy(fx, &fx_saved, sizeof(*fx));
-			dsb_sy();
-			inline_flush_dcache_range(fx, sizeof(*fx));
-			dsb_sy();
-		}
 	}
 
 	/* Still alive: the bite never came. Restore WDT registers and report it. */
@@ -1227,10 +1154,8 @@ static int kexec_dev_release(void *inode, void *file)
 	return 0;
 }
 
-static long kexec_dev_ioctl(void *file, unsigned int cmd, unsigned long arg)
+static long kexec_dev_ioctl_locked(unsigned int cmd, unsigned long arg)
 {
-	(void)file;
-
 	switch (cmd) {
 	case RD08_KEXEC_IOC_RESET:
 		kexec_reset_state();
@@ -1336,6 +1261,18 @@ static long kexec_dev_ioctl(void *file, unsigned int cmd, unsigned long arg)
 	default:
 		return -EINVAL;
 	}
+}
+
+static long kexec_dev_ioctl(void *file, unsigned int cmd, unsigned long arg)
+{
+	long rc;
+
+	(void)file;
+	if (rd08_atomic_xchg(&g_ioctl_latch, 1) != 0)
+		return -EBUSY;
+	rc = kexec_dev_ioctl_locked(cmd, arg);
+	rd08_atomic_set_zero(&g_ioctl_latch);
+	return rc;
 }
 
 extern struct mi54_module __this_module;

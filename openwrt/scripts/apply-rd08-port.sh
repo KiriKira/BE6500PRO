@@ -120,6 +120,15 @@ if [ -d "$IPQ_WIFI_DIR/src" ]; then
 						tmp_regdb=""
 					fi
 				fi
+				if [ "${#regdb_arg[@]}" -eq 0 ]; then
+					if [ "${RD08_ALLOW_MISSING_REGDB:-0}" = "1" ]; then
+						echo "    [$radio] WARNING: no BD_IE_REGDB source found; proceeding because RD08_ALLOW_MISSING_REGDB=1" >&2
+					else
+						echo "ERROR: [$radio] no BD_IE_REGDB source found for $drop (missing $drop_regdb and no extractable regdb in $mi_be6500 / $gl)." >&2
+						echo "       Drop RD08 stock regdb.bin at $drop_regdb or set RD08_ALLOW_MISSING_REGDB=1 to override." >&2
+						exit 1
+					fi
+				fi
 				python3 "$BD2" build -o "$dst" --bdf "$drop" "${regdb_arg[@]}" --name "$bd_name"
 				[ -n "$tmp_regdb" ] && rm -f "$tmp_regdb"
 				mkdir -p "$WRT_DIR/files/lib/firmware/$fw_dir"
@@ -132,6 +141,9 @@ if [ -d "$IPQ_WIFI_DIR/src" ]; then
 			regdb_note="no regdb IE"
 			if python3 "$BD2" lookup-regdb "$dst" "$bd_name" >/dev/null 2>&1; then
 				regdb_note="with BD_IE_REGDB"
+			elif [ "${RD08_ALLOW_MISSING_REGDB:-0}" != "1" ]; then
+				echo "ERROR: [$radio] $dst is missing BD_IE_REGDB for '$bd_name' (set RD08_ALLOW_MISSING_REGDB=1 to allow)" >&2
+				exit 1
 			fi
 			echo "    [$radio] RD08 stock BDF -> board-2.bin entry '$bd_name' ($regdb_note + raw board.bin fallback)"
 			# Cross-check the name format against the gl-be6500 container that

@@ -920,7 +920,15 @@ def cmd_boot_once(args: argparse.Namespace) -> int:
             print(f"==> Router is on a new boot ({bid}): kernel={rel or '?'}")
             if rel.startswith("6.18"):
                 print("==> Linux 6.18 OpenWrt SSH is ONLINE! Running functional acceptance gate (verify-618)...")
-                vrc = cmd_verify_618(args)
+                try:
+                    vrc = cmd_verify_618(args)
+                except HostKeyError as e:
+                    print(str(e))
+                    return 3
+                except (OSError, EOFError, TimeoutError, subprocess.TimeoutExpired, RuntimeError) as e:
+                    print(f"==> Transient SSH error during verify-618 ({e}); retrying until deadline...")
+                    time.sleep(4)
+                    continue
                 if vrc == 0:
                     print("==> SUCCESS: Linux 6.18 OpenWrt booted and passed acceptance gates.")
                     return 0
@@ -934,7 +942,15 @@ def cmd_boot_once(args: argparse.Namespace) -> int:
                 ts = time.strftime("%Y%m%d-%H%M%S")
                 save_path = pathlib.Path("build") / f"postmortem-{ts}.log"
                 save_args = argparse.Namespace(**vars(args), save=str(save_path))
-                cmd_dump_log(save_args)
+                try:
+                    cmd_dump_log(save_args)
+                except HostKeyError as e:
+                    print(str(e))
+                    return 3
+                except (OSError, EOFError, TimeoutError, subprocess.TimeoutExpired, RuntimeError) as e:
+                    print(f"==> Transient SSH error collecting post-mortem log ({e}); retrying until deadline...")
+                    time.sleep(4)
+                    continue
                 return 1
         time.sleep(4)
 
@@ -997,6 +1013,9 @@ def cmd_wdt_canary(args: argparse.Namespace) -> int:
                 rc, out, _ = run_remote(args, f"sh {REMOTE_BOOT_DIR}/kexec-safe-boot.sh wdt-canary-result; "
                                               "cat /tmp/rd08-wdt-canary.log", timeout=45.0)
                 print(out.rstrip())
+            except HostKeyError as e:
+                print(str(e))
+                return 3
             except Exception as e:
                 print(f"==> WARN: could not read canary log: {e}", file=sys.stderr)
             return 1

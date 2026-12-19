@@ -33,7 +33,6 @@ typedef signed long long int64_t;
 #define RD08_RAMOOPS_SIZE         0x00100000ULL
 
 #define RD08_TRACE_PHYS_ADDR      0x7e100000ULL
-#define RD08_TRACE_LOW_PHYS_ADDR  0x57f00000ULL
 #define RD08_TRACE_SIZE           0x00001000ULL
 #define RD08_TRACE_MAGIC          0x54384452U /* "RD8T" LE */
 
@@ -114,6 +113,7 @@ struct rd08_kexec_boot {
 	uint64_t range_end;
 	uint32_t wdt_timeout_sec;
 	uint32_t flags;
+	uint64_t attempt_id; /* unique per-EXEC session id stored in trace.canary_ts */
 };
 
 struct rd08_kexec_status {
@@ -127,22 +127,19 @@ struct rd08_kexec_status {
 };
 
 /*
- * WDT bite canary (diagnostic only, never part of a boot). Answers the one
- * question the rollback design rests on: when the stock kernel is wedged with
- * IRQs masked and nobody pets the KPSS WDT, does the bite reset the board back
- * into stock firmware -- or does it land in Qualcomm download/crashdump mode?
+ * WDT bite canary (diagnostic only, never part of a boot). Answers whether the
+ * board warm-resets back into stock (and whether DC CISW traps) when stock is
+ * wedged with IRQs masked and nobody pets the KPSS WDT.
  * Callers pre-allocate an owned 4 KiB trace page via RD08_KEXEC_IOC_ALLOC_TRACE
- * and persist its PA to disk before invoking this ioctl. Inside the ioctl, the
- * module masks IRQs, runs one set/way clean of all caches (the trampoline's
- * walk; a trap there fails before arming), arms the KPSS WDT (BARK = bite - 1 s,
- * BITE = bite_sec), and ONLY AFTER arming succeeds stamps the owned page AND the
- * fixed low page RD08_TRACE_LOW_PHYS_ADDR (stage RD08_STAGE_WDT_CANARY,
- * canary_ts = stamp), flushes both to DRAM, and spins. Nothing else runs at that
- * point, so borrowing the fixed page is safe; its survival is what the EXEC
- * trampoline record depends on. It returns only if NO bite arrived within
- * bite_sec + RD08_WDT_CANARY_GRACE_SEC: it then restores the WDT registers,
- * clears the owned page, puts the fixed page's bytes back, and fails with
- * -ETIMEDOUT.
+ * and persist its PA + stamp to disk before invoking this ioctl (the module
+ * never writes unowned fixed-address stock RAM). Inside the ioctl, the module
+ * masks IRQs, runs one set/way clean of all caches (the trampoline's walk; a
+ * trap there fails before arming), arms the KPSS WDT (BARK = bite - 1 s,
+ * BITE = bite_sec), and ONLY AFTER arming succeeds stamps the owned trace page
+ * (stage RD08_STAGE_WDT_CANARY, canary_ts = stamp), flushes it to DRAM, and
+ * spins. It returns only if NO bite arrived within bite_sec +
+ * RD08_WDT_CANARY_GRACE_SEC: it then restores the WDT registers, clears the
+ * owned page, and fails with -ETIMEDOUT.
  * Secondary CPUs must be offline (otherwise procd keeps petting from them).
  */
 #define RD08_WDT_CANARY_MAGIC     0x57444343U /* "CCDW" LE */

@@ -118,9 +118,11 @@ class _FakeTime:
 def check_boot_once_logic(mod, parser):
     ns = parser.parse_args(["--password", "x", "boot-once", "--timeout", "120"])
 
-    def run(script, verify_rc=0, fail_grep_once=False):
+    def run(script, verify_seq=None, dump_seq=None, fail_grep_once=False):
         """script: list of boot_id answers (str / None / exception) after the initial one."""
         seq = iter(script)
+        v_iter = iter(verify_seq) if verify_seq is not None else None
+        d_iter = iter(dump_seq) if dump_seq is not None else None
         state = {"bid": None, "calls": [], "verify": 0, "dump": 0, "grep_failed": False}
 
         def fake_run_remote(args, cmd, stdin_bytes=None, timeout=120.0):
@@ -147,10 +149,28 @@ def check_boot_once_logic(mod, parser):
                 return 0, "5.4.213\n", ""
             return 0, "", ""
 
+        def fake_verify(a):
+            state["verify"] += 1
+            if v_iter is None:
+                return 0
+            outcome = next(v_iter)
+            if isinstance(outcome, Exception):
+                raise outcome
+            return outcome
+
+        def fake_dump(a):
+            state["dump"] += 1
+            if d_iter is None:
+                return 0
+            outcome = next(d_iter)
+            if isinstance(outcome, Exception):
+                raise outcome
+            return outcome
+
         saved = (mod.run_remote, mod.time, mod.cmd_verify_618, mod.cmd_dump_log)
         mod.run_remote, mod.time = fake_run_remote, _FakeTime()
-        mod.cmd_verify_618 = lambda a: state.__setitem__("verify", state["verify"] + 1) or verify_rc
-        mod.cmd_dump_log = lambda a: state.__setitem__("dump", state["dump"] + 1) or 0
+        mod.cmd_verify_618 = fake_verify
+        mod.cmd_dump_log = fake_dump
         try:
             return mod.cmd_boot_once(ns), state
         finally:
@@ -161,13 +181,23 @@ def check_boot_once_logic(mod, parser):
     rc, st = run([("OLD",), ("OLD",), None, ("NEW618",)], fail_grep_once=True)
     assert rc == 0 and st["verify"] == 1 and st["dump"] == 0, st["calls"]
     assert any('RD08_BOOT_ONCE_EXIT=$?' in c for c in st["calls"]), st["calls"]
-    # GPT #6: verify-618 failure must propagate non-zero; non-6.18 6.x must not pass.
-    rc, st = run([("OLD",), None, ("NEW618",)], verify_rc=1)
+    # GPT #6 / PR3 #3: verify-618 failure must propagate non-zero without retry; non-6.18 6.x must not pass.
+    rc, st = run([("OLD",), None, ("NEW618",)], verify_seq=[1])
     assert rc == 1 and st["verify"] == 1, st["calls"]
+    # PR3 #3: transient SSH error in cmd_verify_618 retries within deadline; HostKeyError returns 3.
+    rc, st = run([("OLD",), ("NEW618",), ("NEW618",)], verify_seq=[ConnectionResetError("drop"), 0])
+    assert rc == 0 and st["verify"] == 2, st
+    rc, st = run([("OLD",), ("NEW618",)], verify_seq=[mod.HostKeyError("changed", "SHA256:z")])
+    assert rc == 3 and st["verify"] == 1, st
     rc, st = run([("OLD",), None, ("NEW612",)])
     assert rc == 1 and st["verify"] == 0, st["calls"]
     rc, st = run([("OLD",), None, ("RB54",)])
     assert rc == 1 and st["dump"] == 1, st["calls"]
+    # PR3 #3: transient SSH error in cmd_dump_log retries within deadline; HostKeyError returns 3.
+    rc, st = run([("OLD",), ("RB54",), ("RB54",)], dump_seq=[ConnectionResetError("drop"), 0])
+    assert rc == 1 and st["dump"] == 2, st
+    rc, st = run([("OLD",), ("RB54",)], dump_seq=[mod.HostKeyError("changed", "SHA256:y")])
+    assert rc == 3 and st["dump"] == 1, st
     rc, st = run([("OLD",), ("OLD", "RD08_BOOT_ONCE_EXIT=1\nERROR: preflight")])
     assert rc == 1 and st["dump"] == 0 and st["verify"] == 0, st["calls"]
     rc, st = run([("OLD",), mod.HostKeyError("new key", "SHA256:x")])
@@ -269,7 +299,7 @@ def main() -> None:
                     raise OSError("router down")
                 return 0, v + "\n", ""
             if "wdt-canary-result" in cmd:
-                return 0, "RESULT: PASS", ""
+                return 2, "RESULT: INCONCLUSIVE (warm reset after WDT arm observed)", ""
             return 0, "", ""
 
         saved = (mod.run_remote, mod.time)
@@ -280,7 +310,7 @@ def main() -> None:
             mod.run_remote, mod.time = saved
 
     rc, cmds = run_canary(["AAA", None, None, "BBB"])
-    assert rc == 0, cmds
+    assert rc == 2, cmds
     assert any("kexec-safe-boot.sh wdt-canary 7" in c for c in cmds), cmds
     assert any("wdt-canary-result" in c for c in cmds), cmds
     rc, cmds = run_canary(["AAA"] + ["AAA"] * 20)

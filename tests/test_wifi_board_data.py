@@ -142,6 +142,23 @@ def check_apply(bd2):
         if r.returncode != 0:
             fail("second apply run failed:\n" + r.stderr)
 
+    # Without any BD_IE_REGDB source, apply-rd08-port.sh must fail loudly unless
+    # RD08_ALLOW_MISSING_REGDB=1 is explicitly passed.
+    with tempfile.TemporaryDirectory() as d:
+        root = pathlib.Path(d) / "wrt_noregdb"
+        make_fake_tree(root, bd2)
+        src = root / "package/firmware/ipq-wifi/src"
+        for p in ("board-xiaomi_be6500.ipq5332", "board-xiaomi_be6500.qcn9274"):
+            (src / p).unlink()
+        r = subprocess.run(["bash", str(APPLY), str(root)], capture_output=True, text=True)
+        if r.returncode == 0 or "no BD_IE_REGDB source found" not in r.stderr:
+            fail("expected apply-rd08-port.sh to fail without regdb source\nRC=%d\nSTDERR:%s"
+                 % (r.returncode, r.stderr))
+        env = dict(os.environ, RD08_ALLOW_MISSING_REGDB="1")
+        r2 = subprocess.run(["bash", str(APPLY), str(root)], env=env, capture_output=True, text=True)
+        if r2.returncode != 0:
+            fail("expected RD08_ALLOW_MISSING_REGDB=1 override to succeed:\n" + r2.stderr)
+
 
 def main():
     if shutil.which("bash") is None:

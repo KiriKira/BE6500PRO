@@ -91,7 +91,7 @@ def test_flight_recorder(dumper: str) -> None:
             0x1400000000000000,
             0x644D5241,      # "ARMd"
             0xEDFE0DD0,      # FDT BE magic stored LE
-            0,
+            0x1122334455667788,  # unique per-EXEC attempt_id
         )
         with open(tf_path, "wb") as f:
             f.write(trace_buf)
@@ -104,6 +104,7 @@ def test_flight_recorder(dumper: str) -> None:
         )
         assert "stage        : 9 -> TRAMP_JUMPING" in res2.stdout, res2.stdout
         assert "bytes_copied : 17203200" in res2.stdout, res2.stdout
+        assert "attempt_id   : 0x1122334455667788" in res2.stdout, res2.stdout
         assert "entered Linux 6.18" in res2.stdout, res2.stdout
     finally:
         os.unlink(tf_path)

@@ -41,7 +41,7 @@ static const char *stage_hint(const struct rd08_kexec_trace *tr)
 {
 	switch (tr->stage) {
 	case RD08_STAGE_CANARY:
-		return "Canary present: DRAM at 0x7e100000 preserved cleanly.";
+		return "Canary present: DRAM preserved cleanly across warm reboot.";
 	case RD08_STAGE_EXEC_ENTER:
 		return "Hung right after entering handle_exec (check WDT ioremap).";
 	case RD08_STAGE_DEV_SHUTDOWN:
@@ -129,7 +129,7 @@ static int print_trace_struct(const struct rd08_kexec_trace *tr, uint64_t addr)
 	printf("  dtb_magic    : 0x%08x\n", tr->dtb_magic);
 	printf("  canary_ts    : %llu\n", (unsigned long long)tr->canary_ts);
 	if (tr->stage >= RD08_STAGE_EXEC_ENTER && tr->stage <= RD08_STAGE_TRAMP_JUMPING)
-		printf("  session      : 0x%llx (owned trace PA of that EXEC attempt; compare last_trace_pa)\n",
+		printf("  attempt_id   : 0x%016llx (unique per-EXEC session ID; compare last_trace_pa)\n",
 		       (unsigned long long)tr->canary_ts);
 	printf("  hint         : %s\n", stage_hint(tr));
 	return 0;

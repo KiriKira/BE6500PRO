@@ -41,7 +41,7 @@
 		 * dma_pool1@1 has only a dynamic size (no fixed reg), so neither is
 		 * hard-reserved here. Stage-1's owned flight-recorder page is
 		 * allocated by rd08_kexec.ko and injected into /memreserve/ at load
-		 * time; the fixed low recorder page below is reserved here.
+		 * time (the module never writes to unowned fixed RAM addresses).
 		 */
 		mlo_global_mem_0@4db00000 {
 			reg = <0x0 0x4db00000 0x0 0x01100000>;
@@ -56,20 +56,6 @@
 		/* Match RD08 vendor reserved memory gap around 0x56200000 (rsvd1 + rsvd2) */
 		rsvd_vendor@56200000 {
 			reg = <0x0 0x56200000 0x0 0x00100000>;
-			no-map;
-		};
-
-		/*
-		 * Fixed low kexec flight-recorder (RD8T) page, just below the new
-		 * kernel load address. rd08_kexec.ko records the final EXEC stages
-		 * (after device/syscore shutdown, IRQs masked) and the trampoline
-		 * stages here, and the WDT canary stamps it: a low page is the copy
-		 * most likely to survive the stock boot after a rollback (stock 5.4
-		 * allocates top-down). Kept no-map so a 6.18 that boots and later
-		 * crashes cannot overwrite it before dump-log reads it back.
-		 */
-		kexec_trace_low@57f00000 {
-			reg = <0x0 0x57f00000 0x0 0x00001000>;
 			no-map;
 		};
 

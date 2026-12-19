@@ -222,3 +222,20 @@ kexec 不走 reboot notifier。如果 WDT 咬复位时高通 download（crashdum
 未改：`READ_DIAG` 只允许 root 调用，且已限定在 RAM 范围，保持现状。review 里说 trampoline 注释「CPU1-3」有误，这一条是我判断错了：IPQ5322 是 4 核，注释正确。
 
 仍需实机验证：固定页在原厂重启后能否保留，由新的 `wdt-canary` + `wdt-canary-result` 的 `fixed=yes/no` 直接测得。Set/Way 探测是否通过，看 canary 日志能否走到武装 WDT。
+
+---
+
+## 11. PR #3 二轮 review 修复（修订 §10.2，收口 P1/P2 与残余项）
+
+针对 PR #3（`fbd3aaa`）的独立审阅，保留 §10 中已验证有效的改动（CI kmod harness 修复、WDT canary 中的 Set/Way 陷入探测、dead-man 有界 `sync`、EXEC 中 trace 页前置校验防 3 页泄漏），并收口全部 5 条新发现 + 1 条 regdb 补充 + 3 条残余项：
+
+1. **彻底移除未持有固定地址 `0x57f00000` 写入（P1，修订 §10.2）**：`map_fixed_trace()` 仅排除少量符号与当前栈，不能排除 `rd08_alloc_node`、活跃页表、完整调用栈以及 canary 路径中仍在运行的设备 DMA。现已彻底删除 `map_fixed_trace()` 与 `RD08_TRACE_LOW_PHYS_ADDR`；模块只向 `alloc_safe_page()` 合法分配的自有页写入（并从最多 32 次探测中择取最低 PA 以尽量避开原厂 5.4 自顶向下分配，同时立即归还其余页），DTS 与 loader 必保表同步移除 `kexec_trace_low@57f00000`。
+2. **`wdt-canary-result` 严格拆解三项事实且不再以 `PASS` / exit 0 放行（P1）**：`boot_id` 变化且自有页 stamp 留存只能证明「武装后发生了暖复位」，无法在无硬件复位源寄存器的原厂 5.4 上证明复位源一定是 KPSS WDT bite。现分别报告 `rebooted`、`trace_preserved`、`wdt_bite_confirmed=inconclusive`，留存时返回 `RESULT: INCONCLUSIVE`（退出码 `2`），未留存时返回 `RESULT: INCONCLUSIVE`（退出码 `4`，避开 `HostKeyError` 的 `3`），绝不再作为安全门禁返回 `PASS`。
+3. **补齐 `host/rd08-bringup.py` 中 `cmd_verify_618()` / `cmd_dump_log()` 异常处理（P2）**：`cmd_boot_once()` 检测到新内核后调用 `cmd_verify_618()` / `cmd_dump_log()` 时，瞬态网络/SSH 传输异常在原 `deadline` 内重试，`HostKeyError` 统一返回 `3`，真实 `verify-618` 验收失败（非零返回码）直接传播不重试。
+4. **独立 `attempt_id` 取代 `trace_pa` 兼任 session ID（P2）**：`struct rd08_kexec_boot` 新增 `uint64_t attempt_id`，`rd08-kexec-load` 每次 EXEC 从 `/dev/urandom` 生成唯一非零 64 位 ID，同步写入 `last_trace_pa`（`trace_pa=0x... attempt_id=0x...`）与 `trace.canary_ts`；`ramoops-dump` 与 `kexec-safe-boot.sh dump-log` 按 `attempt_id` 判定 `MATCH`/`STALE`，杜绝自有页 PA 复用误判。
+5. **DTB 扩容后完整重跑地址与重叠校验（P2）**：`rd08-kexec-load` 在 `SET_BOOT` 前按 `patched_dtb_len + RD08_DTB_TRACE_SLACK` 预检 RAM 范围、reserved 与 kernel/initrd 重叠；`fdt_patch_chosen_ex()` 注入自有 trace 页 `/memreserve/` 后，按最终 `dtb_with_trace_len` 重跑完整 `validate_pa_range()`、kernel+BSS 重叠、initrd 重叠、`window_end` 及 `verify_stage2_reserved()`；任一校验失败直接报错复位并恢复副核，不再静默放行或提前宣称已加入 `/memreserve/`。
+6. **`apply-rd08-port.sh` 缺少 `BD_IE_REGDB` 默认直接失败（补充）**：打包原始 BDF 生成 `board-2.bin` 时，若本地 `regdb-xiaomi_be6500-pro.bin` 与上游 `board-xiaomi_be6500.*`/`board-glinet_gl-be6500.*` 均无可用 `BD_IE_REGDB`，默认报错退出（除非显式设置 `RD08_ALLOW_MISSING_REGDB=1`），不再静默产出无 regdb IE 的容器。
+7. **三项残余加固**：
+   - `kmod/rd08_kexec.c` 新增 `g_ioctl_latch`（LL/SC 原子锁），串行化同一打开 fd 上的并发 `ioctl`（并发进入返回 `-EBUSY`）。
+   - `openwrt/files/lib/preinit/75_rd08_isolated_overlay` 移除找不到 `${RD08_UBI_VOL:-data}` 卷时盲目回退 `${ubi_dev}_0` 的兜底，避免误挂载未知 UBI 卷。
+   - `.github/workflows/build-rd08-6.18.yml` 新增 `pull_request` 触发的轻量 `stage1-tests` 任务（含 `qemu-aarch64` kmod harness），重型 `build-rd08` 保持仅在 `push: main` 与 `workflow_dispatch` 运行。

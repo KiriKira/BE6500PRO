@@ -2,6 +2,18 @@ name: Build RD08 OpenWrt 6.18 kexec Bundle
 
 on:
   workflow_dispatch:
+  pull_request:
+    branches: [ main ]
+    paths:
+      - 'openwrt/**'
+      - 'include/**'
+      - 'kmod/**'
+      - 'tools/**'
+      - 'scripts/**'
+      - 'host/**'
+      - 'tests/**'
+      - 'Makefile'
+      - '.github/workflows/build-rd08-6.18.yml'
   push:
     branches: [ main ]
     paths:
@@ -13,7 +25,31 @@ on:
       - '.github/workflows/build-rd08-6.18.yml'
 
 jobs:
+  stage1-tests:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout rd08-kexec-openwrt
+        uses: actions/checkout@v4
+
+      - name: Install Stage-1 test & qemu-aarch64 dependencies
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends \
+            build-essential ca-certificates curl device-tree-compiler \
+            python3 python3-cryptography qemu-user xz-utils
+
+      - name: Build Stage-1 kmod, tools, and run full test suite (with qemu-aarch64 harness)
+        env:
+          RD08_REQUIRE_KMOD_HARNESS: "1"
+        run: |
+          ./scripts/setup-toolchain.sh
+          make all && make test
+
   build-rd08:
+    needs: stage1-tests
+    if: github.event_name != 'pull_request'
     runs-on: ubuntu-24.04
     steps:
       - name: Maximize free disk space

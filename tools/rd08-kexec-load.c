@@ -199,10 +199,6 @@ static const struct req_reserved g_required_reserved[] = {
 	{ "qcn9224_pcie1",  0x51e00000ULL, 0x03200000ULL, 1 }, /* 50 MiB active QCN9224 on pcie1 */
 	{ "rsvd_vendor",    0x56200000ULL, 0x00100000ULL, 1 },
 	{ "ramoops",        0x7e000000ULL, 0x00100000ULL, 1 },
-	/* Fixed low flight recorder: the module records the final EXEC stages and
-	 * the WDT canary stamp here (the copy most likely to survive a stock
-	 * reboot), so 6.18 must keep it no-map just like the owned page. */
-	{ "flight_recorder", 0x57f00000ULL, 0x00001000ULL, 1 },
 };
 
 static size_t merge_spans(uint64_t *rs, uint64_t *rsz, size_t nr, uint64_t *ms, uint64_t *me)
@@ -400,6 +396,55 @@ static void reonline_secondary_cpus(void)
 			close(fd);
 		}
 	}
+}
+
+static int validate_dtb_layout(const char *label,
+                               uint64_t dtb_pa, uint64_t dtb_size,
+                               uint64_t kernel_load_pa, uint64_t kernel_mem_sz,
+                               int has_initrd, uint64_t initrd_pa, uint64_t initrd_len,
+                               const struct mem_range *ram, size_t n_ram,
+                               const struct mem_range *rsv, size_t n_rsv)
+{
+	if (validate_pa_range(label, dtb_pa, dtb_size, ram, n_ram, rsv, n_rsv) != 0)
+		return -EINVAL;
+	if (dtb_pa < kernel_load_pa + kernel_mem_sz && dtb_pa + dtb_size > kernel_load_pa) {
+		fprintf(stderr, "ERROR: %s [0x%llx..0x%llx) overlaps kernel+BSS [0x%llx..0x%llx)\n",
+		        label,
+		        (unsigned long long)dtb_pa, (unsigned long long)(dtb_pa + dtb_size),
+		        (unsigned long long)kernel_load_pa, (unsigned long long)(kernel_load_pa + kernel_mem_sz));
+		return -EINVAL;
+	}
+	if (has_initrd && initrd_pa < dtb_pa + dtb_size && initrd_pa + initrd_len > dtb_pa) {
+		fprintf(stderr, "ERROR: %s [0x%llx..0x%llx) overlaps initrd [0x%llx..0x%llx)\n",
+		        label,
+		        (unsigned long long)dtb_pa, (unsigned long long)(dtb_pa + dtb_size),
+		        (unsigned long long)initrd_pa, (unsigned long long)(initrd_pa + initrd_len));
+		return -EINVAL;
+	}
+	return 0;
+}
+
+static uint64_t generate_attempt_id(void)
+{
+	uint64_t id = 0;
+	int fd = open("/dev/urandom", O_RDONLY);
+	if (fd >= 0) {
+		ssize_t n = read(fd, &id, sizeof(id));
+		close(fd);
+		if (n == (ssize_t)sizeof(id) && id != 0ULL)
+			return id;
+	}
+	{
+		struct timespec ts_rt = {0, 0}, ts_mono = {0, 0};
+		clock_gettime(CLOCK_REALTIME, &ts_rt);
+		clock_gettime(CLOCK_MONOTONIC, &ts_mono);
+		id = ((uint64_t)ts_rt.tv_sec << 32) ^ (uint64_t)ts_rt.tv_nsec ^
+		     ((uint64_t)ts_mono.tv_nsec << 16) ^
+		     ((uint64_t)getpid() * 0x9e3779b97f4a7c15ULL);
+		if (id == 0ULL)
+			id = 1ULL;
+	}
+	return id;
 }
 
 static int write_text_file_synced(const char *path, const char *text)
@@ -693,31 +738,30 @@ int main(int argc, char **argv)
 		return 1;
 	}
 
-	if (initrd_buf && initrd_pa < dtb_pa + patched_dtb_len && initrd_pa + initrd_len > dtb_pa) {
-		fprintf(stderr, "ERROR: patched DTB overlaps initrd\n");
-		return 1;
-	}
-
 	if (parse_iomem(iomem_path, ram, &n_ram, rsv, &n_rsv, 64) != 0) {
 		fprintf(stderr, "ERROR: failed to parse iomem '%s'\n", iomem_path);
 		return 1;
 	}
 
-	if (validate_pa_range("kernel", kernel_load_pa, kernel_mem_sz, ram, n_ram, rsv, n_rsv) != 0 ||
-	    validate_pa_range("dtb", dtb_pa, patched_dtb_len, ram, n_ram, rsv, n_rsv) != 0)
+	if (validate_pa_range("kernel", kernel_load_pa, kernel_mem_sz, ram, n_ram, rsv, n_rsv) != 0)
+		return 1;
+
+	/*
+	 * Validate DTB including the +RD08_DTB_TRACE_SLACK headroom reserved for
+	 * adding the owned trace page's /memreserve/ after SET_BOOT (and re-run
+	 * the same full check on the actual expanded DTB length below).
+	 */
+	if (validate_dtb_layout("dtb(+trace-slack)", dtb_pa,
+	                        (uint64_t)patched_dtb_len + RD08_DTB_TRACE_SLACK,
+	                        kernel_load_pa, kernel_mem_sz,
+	                        initrd_buf != NULL, initrd_pa, (uint64_t)initrd_len,
+	                        ram, n_ram, rsv, n_rsv) != 0)
 		return 1;
 
 	if (initrd_buf &&
 	    validate_pa_range("initrd", initrd_pa, initrd_len, ram, n_ram, rsv, n_rsv) != 0)
 		return 1;
 
-	/* Check pairwise segment overlap against kernel BSS */
-	if (dtb_pa < kernel_load_pa + kernel_mem_sz && dtb_pa + patched_dtb_len > kernel_load_pa) {
-		fprintf(stderr, "ERROR: DTB [0x%llx..0x%llx) overlaps kernel+BSS [0x%llx..0x%llx)\n",
-		        (unsigned long long)dtb_pa, (unsigned long long)(dtb_pa + patched_dtb_len),
-		        (unsigned long long)kernel_load_pa, (unsigned long long)(kernel_load_pa + kernel_mem_sz));
-		return 1;
-	}
 	if (initrd_buf &&
 	    initrd_pa < kernel_load_pa + kernel_mem_sz && initrd_pa + initrd_len > kernel_load_pa) {
 		fprintf(stderr, "ERROR: initrd overlaps kernel+BSS\n");
@@ -820,12 +864,15 @@ int main(int argc, char **argv)
 			return 1;
 		}
 
+		uint64_t attempt_id = generate_attempt_id();
+
 		memset(&boot, 0, sizeof(boot));
 		boot.entry_pa = kernel_load_pa;
 		boot.dtb_pa = dtb_pa;
 		boot.range_start = window_start;
 		boot.range_end = window_end;
 		boot.wdt_timeout_sec = (uint32_t)wdt_sec;
+		boot.attempt_id = attempt_id;
 		if (skip_dev_shut) boot.flags |= RD08_BOOT_FLAG_SKIP_DEV_SHUTDOWN;
 		if (skip_syscore)  boot.flags |= RD08_BOOT_FLAG_SKIP_SYSCORE;
 		if (wdt_sec > 0 && do_exec) boot.flags |= RD08_BOOT_FLAG_PING_WDT;
@@ -834,44 +881,62 @@ int main(int argc, char **argv)
 		if (ioctl(kfd, RD08_KEXEC_IOC_SET_BOOT, &boot) != 0) {
 			perror("RD08_KEXEC_IOC_SET_BOOT");
 			close(kfd);
+			if (do_exec) reonline_secondary_cpus();
 			return 1;
 		}
 
 		/*
 		 * Retrieve the module-owned 4 KiB flight-recorder PA allocated by
 		 * SET_BOOT, add it to Stage-2's /memreserve/ so Linux 6.18 never
-		 * overwrites it, and persist its PA to disk before jumping.
+		 * overwrites it, re-run full address/overlap/reserved validation on
+		 * the expanded DTB, and persist trace_pa + attempt_id before jumping.
 		 */
 		memset(&kst, 0, sizeof(kst));
 		if (ioctl(kfd, RD08_KEXEC_IOC_STATUS, &kst) == 0 && kst.trace_pa != 0ULL) {
 			uint8_t *dtb_with_trace = NULL;
 			size_t dtb_with_trace_len = 0;
-			printf("  trace  : module-owned PA 0x%llx (4 KiB, added to /memreserve/)\n",
-			       (unsigned long long)kst.trace_pa);
+
 			if (fdt_patch_chosen_ex(dtb_buf, dtb_len, cmdline,
 			                        initrd_buf ? initrd_pa : 0ULL,
 			                        initrd_buf ? (initrd_pa + initrd_len) : 0ULL,
 			                        kst.trace_pa, RD08_TRACE_SIZE,
-			                        &dtb_with_trace, &dtb_with_trace_len) == 0) {
-				if ((!initrd_buf || dtb_pa + dtb_with_trace_len <= initrd_pa) &&
-				    dtb_pa + dtb_with_trace_len <= window_end) {
-					free(patched_dtb);
-					patched_dtb = dtb_with_trace;
-					patched_dtb_len = dtb_with_trace_len;
-				} else {
-					free(dtb_with_trace);
-					fprintf(stderr, "WARN: DTB with the trace /memreserve/ (%zu bytes) would overlap initrd or leave the boot window; "
-					        "keeping the DTB without it (6.18 may reuse owned trace page 0x%llx; the fixed page 0x57f00000 is still no-map)\n",
-					        dtb_with_trace_len, (unsigned long long)kst.trace_pa);
-				}
-			} else {
-				fprintf(stderr, "WARN: could not add trace /memreserve/ to the DTB; keeping the DTB without it "
-				        "(6.18 may reuse owned trace page 0x%llx; the fixed page 0x57f00000 is still no-map)\n",
+			                        &dtb_with_trace, &dtb_with_trace_len) != 0) {
+				fprintf(stderr, "ERROR: could not add owned trace page 0x%llx to stage-2 DTB /memreserve/\n",
 				        (unsigned long long)kst.trace_pa);
+				ioctl(kfd, RD08_KEXEC_IOC_RESET, 0);
+				close(kfd);
+				if (do_exec) reonline_secondary_cpus();
+				return 1;
 			}
+			if (validate_dtb_layout("dtb+trace", dtb_pa, (uint64_t)dtb_with_trace_len,
+			                        kernel_load_pa, kernel_mem_sz,
+			                        initrd_buf != NULL, initrd_pa, (uint64_t)initrd_len,
+			                        ram, n_ram, rsv, n_rsv) != 0 ||
+			    dtb_pa + dtb_with_trace_len > window_end ||
+			    ((do_exec || do_check_reserved) &&
+			     verify_stage2_reserved(dtb_with_trace, dtb_with_trace_len) != 0)) {
+				fprintf(stderr,
+				        "ERROR: expanded DTB with trace /memreserve/ (%zu bytes @ 0x%llx) failed post-expansion validation (window_end=0x%llx)\n",
+				        dtb_with_trace_len, (unsigned long long)dtb_pa,
+				        (unsigned long long)window_end);
+				free(dtb_with_trace);
+				ioctl(kfd, RD08_KEXEC_IOC_RESET, 0);
+				close(kfd);
+				if (do_exec) reonline_secondary_cpus();
+				return 1;
+			}
+
+			free(patched_dtb);
+			patched_dtb = dtb_with_trace;
+			patched_dtb_len = dtb_with_trace_len;
+			printf("  trace  : module-owned PA 0x%llx attempt_id=0x%016llx (4 KiB, added to /memreserve/)\n",
+			       (unsigned long long)kst.trace_pa, (unsigned long long)attempt_id);
+
 			if (trace_pa_file) {
-				char buf[64];
-				snprintf(buf, sizeof(buf), "0x%llx\n", (unsigned long long)kst.trace_pa);
+				char buf[128];
+				snprintf(buf, sizeof(buf), "trace_pa=0x%llx attempt_id=0x%016llx\n",
+				         (unsigned long long)kst.trace_pa,
+				         (unsigned long long)attempt_id);
 				if (write_text_file_synced(trace_pa_file, buf) != 0)
 					perror("WARN: write(--trace-pa-file)");
 			}

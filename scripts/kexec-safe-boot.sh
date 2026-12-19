@@ -10,7 +10,6 @@ AUTO_ENABLED_FLAG="$STATE_DIR/auto_boot_enabled"
 AUTO_DISABLED_FLAG="$STATE_DIR/auto_boot_disabled"
 LAST_BOOT_LOG="$STATE_DIR/last_boot.log"
 LAST_TRACE_PA_FILE="$STATE_DIR/last_trace_pa"
-FIXED_TRACE_PA="0x57f00000"	# RD08_TRACE_LOW_PHYS_ADDR
 WDT_CANARY_FLAG="$STATE_DIR/wdt_canary"
 WDT_CANARY_META="$STATE_DIR/wdt_canary.meta"
 KEXEC_DEV="${KEXEC_DEV:-/dev/rd08_kexec}"
@@ -192,7 +191,6 @@ cmd_test_persist() {
 	local dumper="$BOOT_DIR/ramoops-dump"
 	local ko="$BOOT_DIR/rd08_kexec.ko"
 	local loaded_here=0
-	local rc_low=0
 	local rc_trace=0
 	local rc_ramoops=0
 
@@ -209,11 +207,8 @@ cmd_test_persist() {
 		return 1
 	fi
 
-	"$dumper" --kexec-dev /dev/rd08_kexec --addr 0x57f00000 --dump-trace || rc_low=$?
-	if [ "$rc_low" -eq 0 ] || [ "$rc_low" -eq 3 ]; then
-		"$dumper" --kexec-dev /dev/rd08_kexec --dump-trace || rc_trace=$?
-	fi
-	if { [ "$rc_low" -eq 0 ] || [ "$rc_low" -eq 3 ]; } && { [ "$rc_trace" -eq 0 ] || [ "$rc_trace" -eq 3 ]; }; then
+	"$dumper" --kexec-dev /dev/rd08_kexec --dump-trace || rc_trace=$?
+	if [ "$rc_trace" -eq 0 ] || [ "$rc_trace" -eq 3 ]; then
 		"$dumper" --kexec-dev /dev/rd08_kexec || rc_ramoops=$?
 	fi
 
@@ -221,10 +216,6 @@ cmd_test_persist() {
 		rmmod rd08_kexec 2>/dev/null || true
 	fi
 
-	if [ "$rc_low" -ne 0 ] && [ "$rc_low" -ne 3 ]; then
-		echo "ERROR: kernel-assisted low trace (0x57f00000) readback failed (rc=$rc_low)" >&2
-		return 1
-	fi
 	if [ "$rc_trace" -ne 0 ] && [ "$rc_trace" -ne 3 ]; then
 		echo "ERROR: kernel-assisted trace (0x7e100000) readback failed (rc=$rc_trace)" >&2
 		return 1
@@ -234,7 +225,7 @@ cmd_test_persist() {
 		return 1
 	fi
 
-	log "Kernel-assisted diagnostic RAM readback verified (0x57f00000 low trace + 0x7e000000 ramoops + 0x7e100000 trace via /dev/rd08_kexec; live RAM untouched)."
+	log "Kernel-assisted diagnostic RAM readback verified (0x7e000000 ramoops + 0x7e100000 legacy trace via /dev/rd08_kexec; live RAM untouched)."
 }
 
 prepare_kernel_image() {
@@ -381,8 +372,8 @@ canary_stamp_ok() {
 cmd_wdt_canary_result() {
 	local dumper="$BOOT_DIR/ramoops-dump"
 	local ko="$BOOT_DIR/rd08_kexec.ko"
-	local loaded_here=0 out_fixed="" out_owned="" armed_boot="" armed_ts="" meta_pa="" meta_stamp="" verdict="" now_boot
-	local fixed_ok=no owned_ok=no
+	local loaded_here=0 out_owned="" armed_boot="" armed_ts="" meta_pa="" meta_stamp="" verdict="" now_boot
+	local owned_ok=no
 
 	if [ ! -f "$WDT_CANARY_FLAG" ]; then
 		echo "No pending WDT canary ($WDT_CANARY_FLAG missing)." >&2
@@ -417,54 +408,44 @@ cmd_wdt_canary_result() {
 		meta_stamp="$(sed -n 's/.*stamp=\([0-9][0-9]*\).*/\1/p' "$WDT_CANARY_META" | head -n 1)"
 	fi
 
-	# The module stamps two copies: the fixed low page (what EXEC's final
-	# stages and the trampoline record into, so its survival is what matters)
-	# and the owned page it allocated (arbitrary PA).
-	if [ -x "$dumper" ] && [ -f "$ko" ]; then
+	# The module stamps ONLY its legitimately allocated owned page (never
+	# unowned fixed RAM). Read it back via RD08_KEXEC_IOC_READ_DIAG.
+	if [ -x "$dumper" ] && [ -f "$ko" ] && [ -n "$meta_pa" ]; then
 		if ! lsmod 2>/dev/null | grep -q '^rd08_kexec '; then
 			insmod "$ko" 2>/dev/null && loaded_here=1 || true
 		fi
-		out_fixed="$("$dumper" --kexec-dev "$KEXEC_DEV" --addr "$FIXED_TRACE_PA" --dump-trace 2>&1)" || true
-		echo "--- fixed low page $FIXED_TRACE_PA ---"
-		echo "$out_fixed"
-		if [ -n "$meta_pa" ]; then
-			out_owned="$("$dumper" --kexec-dev "$KEXEC_DEV" --addr "$meta_pa" --dump-trace 2>&1)" || true
-			echo "--- owned page $meta_pa ---"
-			echo "$out_owned"
-		fi
+		out_owned="$("$dumper" --kexec-dev "$KEXEC_DEV" --addr "$meta_pa" --dump-trace 2>&1)" || true
+		echo "--- owned page $meta_pa ---"
+		echo "$out_owned"
 		[ "$loaded_here" = "1" ] && rmmod rd08_kexec 2>/dev/null || true
 	fi
-	canary_stamp_ok "$out_fixed" "$meta_stamp" "$armed_ts" && fixed_ok=yes
 	[ -n "$meta_pa" ] && canary_stamp_ok "$out_owned" "$meta_stamp" "$armed_ts" && owned_ok=yes
 
+	# Report the three facts independently. Stock 5.4 exposes no hardware
+	# reset-reason register, so wdt_bite_confirmed is ALWAYS inconclusive and
+	# this command NEVER emits PASS / exit 0 as an automated safety gate.
 	echo "CHECK: rebooted=yes (boot_id changed)"
-	if [ "$fixed_ok" = "yes" ] || [ "$owned_ok" = "yes" ]; then
-		verdict="PASS-warm-reset"
-		echo "CHECK: ram_preserved=yes fixed($FIXED_TRACE_PA)=$fixed_ok owned(${meta_pa:-none})=$owned_ok stamp=${meta_stamp:-unknown}"
-		if [ "$fixed_ok" != "yes" ]; then
-			echo "WARNING: only the owned page kept the stamp; the fixed low page that EXEC's final stages and the"
-			echo "         trampoline record into did not survive this stock boot, so a real EXEC hang may leave only"
-			echo "         the owned page's record (stages up to BRANCH_TRAMP)."
-		fi
-		echo "CHECK: wdt_bite_confirmed=warm-reset-after-arm (stock 5.4 exposes no hardware reset-reason register)"
-		echo "RESULT: PASS (warm reset confirmed) - board warm-reset back into stock ($(uname -r)) AFTER IRQs masked & WDT armed."
+	if [ "$owned_ok" = "yes" ]; then
+		verdict="INCONCLUSIVE-warm-reset"
+		echo "CHECK: trace_preserved=yes owned=${meta_pa:-none} stamp=${meta_stamp:-unknown}"
+		echo "CHECK: wdt_bite_confirmed=inconclusive (stock 5.4 exposes no hardware reset-reason register)"
+		echo "RESULT: INCONCLUSIVE (warm reset after WDT arm observed; hardware reset source unverified) - board rebooted into stock ($(uname -r)) with owned post-arm stamp intact, but cannot prove reset source was KPSS WDT bite."
 		mv "$WDT_CANARY_FLAG" "$WDT_CANARY_FLAG.done" 2>/dev/null || true
 		echo "result $verdict $(date +%s)" >> "$WDT_CANARY_FLAG.done" 2>/dev/null || true
 		rm -f "$WDT_CANARY_META"
 		sync
-		return 0
+		return 2
 	fi
 
-	verdict="INCONCLUSIVE"
-	echo "CHECK: ram_preserved=no (neither the fixed page $FIXED_TRACE_PA nor the owned page ${meta_pa:-unknown} kept a matching WDT_CANARY stamp)"
-	echo "CHECK: wdt_bite_confirmed=no (cannot distinguish a WDT bite from a manual cold power-cycle or unrelated reset)"
-	echo "RESULT: INCONCLUSIVE - board rebooted into stock ($(uname -r)), but no post-arm warm-reset proof survived."
-	echo "        Do NOT treat this as a safety endorsement for boot-once."
+	verdict="INCONCLUSIVE-no-trace"
+	echo "CHECK: trace_preserved=no (owned page ${meta_pa:-unknown} did not retain a matching WDT_CANARY stamp)"
+	echo "CHECK: wdt_bite_confirmed=inconclusive (stock 5.4 exposes no hardware reset-reason register; cannot distinguish from cold power-cycle)"
+	echo "RESULT: INCONCLUSIVE (rebooted, trace not preserved) - board rebooted into stock ($(uname -r)), but no post-arm trace proof survived."
 	mv "$WDT_CANARY_FLAG" "$WDT_CANARY_FLAG.done" 2>/dev/null || true
 	echo "result $verdict $(date +%s)" >> "$WDT_CANARY_FLAG.done" 2>/dev/null || true
 	rm -f "$WDT_CANARY_META"
 	sync
-	return 2
+	return 4
 }
 
 rmmod_list() {
@@ -732,7 +713,7 @@ cmd_disable_auto() {
 cmd_dump_log() {
 	local dumper="$BOOT_DIR/ramoops-dump"
 	local ko="$BOOT_DIR/rd08_kexec.ko"
-	local loaded_here=0 saved_trace_pa="" fixed_out="" fixed_sess=""
+	local loaded_here=0 meta_line="" saved_trace_pa="" saved_attempt_id="" owned_out="" trace_attempt_id=""
 
 	if [ ! -c /dev/rd08_kexec ] && [ -f "$ko" ]; then
 		if ! lsmod 2>/dev/null | grep -q '^rd08_kexec '; then
@@ -741,29 +722,35 @@ cmd_dump_log() {
 	fi
 
 	echo "================================================================"
-	echo "1. KEXEC FLIGHT RECORDER (fixed $FIXED_TRACE_PA / owned last_trace_pa / 0x7e100000 legacy)"
+	echo "1. KEXEC FLIGHT RECORDER (owned last_trace_pa / 0x7e100000 legacy)"
 	echo "================================================================"
 	if [ -x "$dumper" ]; then
-		saved_trace_pa=""
 		if [ -f "$LAST_TRACE_PA_FILE" ]; then
-			saved_trace_pa="$(head -n 1 "$LAST_TRACE_PA_FILE" 2>/dev/null | tr -d ' \r\n')"
-		fi
-		# Final EXEC stages (after device/syscore shutdown) and the trampoline
-		# record into the fixed low page; its session id is the owned PA.
-		echo "--- fixed low page $FIXED_TRACE_PA (final EXEC + trampoline stages) ---"
-		fixed_out="$("$dumper" --kexec-dev "$KEXEC_DEV" --addr "$FIXED_TRACE_PA" --dump-trace 2>&1)" || true
-		echo "$fixed_out"
-		fixed_sess="$(echo "$fixed_out" | sed -n 's/.*session *: *\(0x[0-9a-fA-F]*\).*/\1/p' | head -n 1)"
-		if [ -n "$fixed_sess" ] && [ -n "$saved_trace_pa" ]; then
-			if [ "$fixed_sess" = "$saved_trace_pa" ]; then
-				echo "session: matches last_trace_pa ($saved_trace_pa): record is consistent with the last EXEC attempt"
-			else
-				echo "session: $fixed_sess != last_trace_pa $saved_trace_pa: STALE record from an older attempt"
+			meta_line="$(head -n 1 "$LAST_TRACE_PA_FILE" 2>/dev/null | tr -d '\r\n')"
+			saved_trace_pa="$(echo "$meta_line" | sed -n 's/.*trace_pa=\(0x[0-9a-fA-F][0-9a-fA-F]*\).*/\1/p')"
+			saved_attempt_id="$(echo "$meta_line" | sed -n 's/.*attempt_id=\(0x[0-9a-fA-F][0-9a-fA-F]*\).*/\1/p')"
+			if [ -z "$saved_trace_pa" ]; then
+				case "$meta_line" in
+					0x*) saved_trace_pa="$(echo "$meta_line" | awk '{print $1}')" ;;
+				esac
 			fi
 		fi
 		if [ -n "$saved_trace_pa" ]; then
-			echo "--- owned page $saved_trace_pa (EXEC stages up to BRANCH_TRAMP) ---"
-			"$dumper" --kexec-dev "$KEXEC_DEV" --addr "$saved_trace_pa" --dump-trace || true
+			echo "--- owned page $saved_trace_pa (expected attempt_id=${saved_attempt_id:-none}) ---"
+			owned_out="$("$dumper" --kexec-dev "$KEXEC_DEV" --addr "$saved_trace_pa" --dump-trace 2>&1)" || true
+			echo "$owned_out"
+			trace_attempt_id="$(echo "$owned_out" | sed -n 's/.*attempt_id *: *\(0x[0-9a-fA-F]*\).*/\1/p' | head -n 1)"
+			if [ -n "$saved_attempt_id" ]; then
+				if [ -n "$trace_attempt_id" ] && [ "$trace_attempt_id" = "$saved_attempt_id" ]; then
+					echo "attempt_id: MATCH ($saved_attempt_id) - record belongs to the last EXEC attempt"
+				elif [ -n "$trace_attempt_id" ]; then
+					echo "attempt_id: STALE (trace=$trace_attempt_id != expected=$saved_attempt_id) - record is from an older attempt"
+				else
+					echo "attempt_id: MISSING (expected=$saved_attempt_id; owned trace page overwritten or not stamped)"
+				fi
+			fi
+		else
+			echo "(no last_trace_pa recorded)"
 		fi
 		echo "--- legacy page 0x7e100000 ---"
 		"$dumper" --kexec-dev "$KEXEC_DEV" --dump-trace || true
