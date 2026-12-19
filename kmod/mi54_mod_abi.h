@@ -33,6 +33,7 @@ typedef long          ssize_t;
 typedef unsigned long uintptr_t;
 typedef uint32_t      gfp_t;
 
+#define KERN_EMERG   "\001" "0"
 #define KERN_INFO    "\001" "6"
 #define KERN_WARNING "\001" "4"
 #define KERN_ERR     "\001" "3"
@@ -49,6 +50,7 @@ typedef uint32_t      gfp_t;
 #define EBUSY  16
 #define EFAULT 14
 #define ENODEV 19
+#define ETIMEDOUT 110
 #define EINVAL_RET (-EINVAL)
 
 #define MI54_THIS_MODULE_SIZE   0x300U

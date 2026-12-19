@@ -596,6 +596,24 @@ static long handle_exec(void)
 			       (unsigned long long)g_kexec.syms.__ioremap);
 		}
 
+		/*
+		 * Data symbols resolve only with CONFIG_KALLSYMS_ALL (and
+		 * kexec_in_progress only with CONFIG_KEXEC_CORE). 0 = that safety
+		 * step is silently skipped on a real EXEC, so make it visible here.
+		 */
+		if (g_sym_kexec_in_progress)
+			printk(KERN_INFO "rd08_kexec: dry-run sym kexec_in_progress=0x%llx (cur=%u) -> PCIe bus-master clear ACTIVE\n",
+			       (unsigned long long)g_sym_kexec_in_progress,
+			       (unsigned int)*(const volatile uint8_t *)(uintptr_t)g_sym_kexec_in_progress);
+		else
+			printk(KERN_WARNING "rd08_kexec: dry-run sym kexec_in_progress NOT resolved -> stock pci shutdown will NOT clear bus-master (quiesce must remove PCIe endpoints)\n");
+		if (g_sym_cpu_online_mask)
+			printk(KERN_INFO "rd08_kexec: dry-run sym __cpu_online_mask=0x%llx (online=0x%llx)\n",
+			       (unsigned long long)g_sym_cpu_online_mask,
+			       (unsigned long long)*(const volatile uint64_t *)(uintptr_t)g_sym_cpu_online_mask);
+		else
+			printk(KERN_WARNING "rd08_kexec: dry-run sym __cpu_online_mask NOT resolved -> in-module secondary-CPU check skipped\n");
+
 		lin_off = (uint64_t)(uintptr_t)tramp_va - tramp_pa;
 		trace_ok = (arm64_va_to_pa_hw((const void *)(uintptr_t)(RD08_TRACE_LOW_PHYS_ADDR + lin_off)) == RD08_TRACE_LOW_PHYS_ADDR);
 		printk(KERN_INFO "rd08_kexec: dry-run flight-recorder linear-map check pa=0x%llx ok=%d\n",
@@ -664,9 +682,12 @@ static long handle_exec(void)
 		 * then clears PCIe bus-master (DMA) on each endpoint (QCN9274/9224),
 		 * which it otherwise leaves running across a plain shutdown.
 		 * (device_shutdown presence was asserted at entry.)
+		 * 5.4 declares `extern bool kexec_in_progress;` -- a ONE-byte object.
+		 * Store exactly one byte: a 32-bit store would clobber the three
+		 * neighbouring bytes of whatever the linker placed next to it.
 		 */
 		if (g_sym_kexec_in_progress)
-			*(volatile int *)(uintptr_t)g_sym_kexec_in_progress = 1;
+			*(volatile uint8_t *)(uintptr_t)g_sym_kexec_in_progress = 1;
 		trace_update(tr, RD08_STAGE_DEV_SHUTDOWN);
 		((void (*)(void))(uintptr_t)g_kexec.syms.device_shutdown)();
 	}
@@ -775,6 +796,146 @@ static int handle_read_diag(const struct rd08_kexec_read_diag *req)
 	return 0;
 }
 
+static inline uint64_t rd08_read_cntfrq(void)
+{
+	uint64_t v;
+	__asm__ volatile("mrs %0, cntfrq_el0" : "=r"(v));
+	return v;
+}
+
+static inline uint64_t rd08_read_cntvct(void)
+{
+	uint64_t v;
+	__asm__ volatile("isb\n\tmrs %0, cntvct_el0" : "=r"(v) : : "memory");
+	return v;
+}
+
+/*
+ * WDT bite canary -- see struct rd08_kexec_wdt_canary in the uapi header.
+ * Mirrors the state EXEC leaves the stock kernel in after `msr daifset`
+ * (IRQs masked, single CPU, nobody petting, WDT armed with BARK = BITE - 1 s)
+ * without touching device_shutdown() or any staged payload. Success = the
+ * board resets and never returns here.
+ */
+static long handle_wdt_canary(const struct rd08_kexec_wdt_canary *req)
+{
+	struct rd08_kexec_trace *tr = NULL;
+	struct rd08_kexec_trace saved;
+	uint32_t orig_en = 0, orig_sts = 0, orig_bark = 0, orig_bite = 0;
+	uint32_t bite_ticks, bark_ticks, en_after;
+	uint64_t cntfrq, deadline, daif, probe_pa, lin_off;
+	void *wdt_base, *probe;
+
+	if (!req || req->magic != RD08_WDT_CANARY_MAGIC ||
+	    req->bite_sec < RD08_WDT_CANARY_MIN_SEC || req->bite_sec > RD08_WDT_CANARY_MAX_SEC)
+		return -EINVAL;
+
+	/* A secondary CPU keeps scheduling procd, which keeps petting: no bite. */
+	if (g_sym_cpu_online_mask) {
+		uint64_t online = *(const volatile uint64_t *)(uintptr_t)g_sym_cpu_online_mask;
+		if ((online & ~1ULL) != 0ULL) {
+			printk(KERN_ERR "rd08_kexec: WDT canary refused, secondary CPUs online (mask=0x%llx)\n",
+			       (unsigned long long)online);
+			return -EBUSY;
+		}
+	}
+
+	cntfrq = rd08_read_cntfrq();
+	if (cntfrq == 0ULL)
+		return -EIO;
+
+	wdt_base = map_kpss_watchdog();
+	if (!wdt_base) {
+		printk(KERN_ERR "rd08_kexec: WDT canary: KPSS WDT ioremap failed\n");
+		return -ENODEV;
+	}
+	read_kpss_watchdog_regs(wdt_base, &orig_en, &orig_sts, &orig_bark, &orig_bite);
+
+	/* Linear-map offset from a probe page (as handle_read_diag does). */
+	probe = (void *)(uintptr_t)__get_free_pages(GFP_KERNEL, 0);
+	if (probe) {
+		probe_pa = arm64_va_to_pa_hw(probe);
+		free_pages((unsigned long)(uintptr_t)probe, 0);
+		if (probe_pa != 0ULL) {
+			lin_off = (uint64_t)(uintptr_t)probe - probe_pa;
+			tr = (struct rd08_kexec_trace *)(uintptr_t)(RD08_TRACE_LOW_PHYS_ADDR + lin_off);
+			if (arm64_va_to_pa_hw(tr) != RD08_TRACE_LOW_PHYS_ADDR)
+				tr = NULL;
+		}
+	}
+	if (tr) {
+		/*
+		 * 0x57f00000 is ordinary stock RAM: borrow the bytes and put them
+		 * back if the bite never comes, so a failed canary leaves no damage.
+		 */
+		memcpy(&saved, tr, sizeof(saved));
+		memset(tr, 0, sizeof(*tr));
+		tr->magic = RD08_TRACE_MAGIC;
+		tr->stage = RD08_STAGE_WDT_CANARY;
+		tr->current_el = (uint32_t)((arm64_read_sysreg_currentel() >> 2) & 3ULL);
+		tr->sctlr_el1 = arm64_read_sctlr_el1();
+		tr->tcr_el1 = arm64_read_tcr_el1();
+		tr->canary_ts = req->stamp;
+		dsb_sy();
+		inline_flush_dcache_range(tr, sizeof(*tr));
+		dsb_sy();
+	} else {
+		printk(KERN_WARNING "rd08_kexec: WDT canary: trace page 0x%llx not linear-mapped; testing reset path only\n",
+		       (unsigned long long)RD08_TRACE_LOW_PHYS_ADDR);
+	}
+
+	bite_ticks = req->bite_sec * 32768U;
+	bark_ticks = (req->bite_sec - 1U) * 32768U;
+	printk(KERN_EMERG "rd08_kexec: WDT CANARY: masking IRQs, arming KPSS WDT bite=%us (was EN=0x%x BARK=0x%x BITE=0x%x); expect reset to STOCK\n",
+	       req->bite_sec, orig_en, orig_bark, orig_bite);
+
+	__asm__ volatile("mrs %0, daif" : "=r"(daif));
+	__asm__ volatile("msr daifset, #0xf" : : : "memory");
+	en_after = arm_kpss_watchdog_mapped(wdt_base, orig_en, bark_ticks, bite_ticks);
+
+	if (en_after & 1U) {
+		deadline = rd08_read_cntvct() +
+			   cntfrq * (uint64_t)(req->bite_sec + RD08_WDT_CANARY_GRACE_SEC);
+		while ((int64_t)(rd08_read_cntvct() - deadline) < 0)
+			__asm__ volatile("yield" : : : "memory");
+	}
+
+	/* Still alive: the bite never came. Undo everything and report it. */
+	{
+		volatile uint32_t *reg_rst  = (volatile uint32_t *)((uint8_t *)wdt_base + RD08_WDT_REG_RST);
+		volatile uint32_t *reg_en   = (volatile uint32_t *)((uint8_t *)wdt_base + RD08_WDT_REG_EN);
+		volatile uint32_t *reg_bark = (volatile uint32_t *)((uint8_t *)wdt_base + RD08_WDT_REG_BARK);
+		volatile uint32_t *reg_bite = (volatile uint32_t *)((uint8_t *)wdt_base + RD08_WDT_REG_BITE);
+
+		*reg_en = 0U;
+		dsb_sy();
+		*reg_rst = 1U;
+		*reg_bark = orig_bark;
+		*reg_bite = orig_bite;
+		dsb_sy();
+		*reg_en = orig_en;
+		dsb_sy();
+		*reg_rst = 1U;
+		dsb_sy();
+	}
+	if (tr) {
+		memcpy(tr, &saved, sizeof(saved));
+		dsb_sy();
+		inline_flush_dcache_range(tr, sizeof(*tr));
+		dsb_sy();
+	}
+	__asm__ volatile("msr daif, %0" : : "r"(daif) : "memory");
+	unmap_kpss_watchdog(wdt_base);
+
+	if (!(en_after & 1U)) {
+		printk(KERN_ERR "rd08_kexec: WDT canary: WDT failed to arm (EN=0x%x); registers restored\n", en_after);
+		return -EIO;
+	}
+	printk(KERN_ERR "rd08_kexec: WDT CANARY FAILED: no bite within %us -- the HW WDT rollback net is NOT effective\n",
+	       req->bite_sec + RD08_WDT_CANARY_GRACE_SEC);
+	return -ETIMEDOUT;
+}
+
 static int kexec_dev_open(void *inode, void *file)
 {
 	(void)inode;
@@ -861,6 +1022,13 @@ static long kexec_dev_ioctl(void *file, unsigned int cmd, unsigned long arg)
 	case RD08_KEXEC_IOC_EXEC:
 		return handle_exec();
 
+	case RD08_KEXEC_IOC_WDT_CANARY: {
+		struct rd08_kexec_wdt_canary req;
+		if (mi54_copy_from_user(&req, (const void *)(uintptr_t)arg, sizeof(req)) != 0)
+			return -EFAULT;
+		return handle_wdt_canary(&req);
+	}
+
 	case RD08_KEXEC_IOC_READ_DIAG: {
 		struct rd08_kexec_read_diag req;
 		if (mi54_copy_from_user(&req, (const void *)(uintptr_t)arg, sizeof(req)) != 0)
@@ -906,6 +1074,9 @@ static int rd08_kexec_init(void)
 	/* Optional data symbols (not part of the SET_SYMS ABI); best-effort. */
 	g_sym_kexec_in_progress = kallsyms_lookup_name("kexec_in_progress");
 	g_sym_cpu_online_mask = kallsyms_lookup_name("__cpu_online_mask");
+	printk(KERN_INFO "rd08_kexec: data syms kexec_in_progress=0x%llx __cpu_online_mask=0x%llx (0 = needs CONFIG_KALLSYMS_ALL; step skipped)\n",
+	       (unsigned long long)g_sym_kexec_in_progress,
+	       (unsigned long long)g_sym_cpu_online_mask);
 
 	ret = misc_register(&kexec_miscdev);
 	if (ret != 0) {

@@ -14,5 +14,8 @@ b03e685c8e7a89cea8af86724be5b082  board-xiaomi_be6500-pro.ipq5332
 11346ec01d6c4378e888c912f7b894fb  board-xiaomi_be6500-pro.qcn9274
 ```
 
-依据见 `docs/WIFI_BRINGUP_EVIDENCE.md` §3：原厂用 `bdwlan.<boardid>` 独立文件，
+两者都是**原始 bdwlan BDF**（无 `QCA-ATH12K-BOARD` 魔数），不能直接当 ath12k 的 `board-2.bin` 用；
+`apply-rd08-port.sh` 会用 `openwrt/scripts/ath12k-board2.py` 封装（见 `README.md`）。
+
+依据见 PR #1 的 `docs/WIFI_BRINGUP_EVIDENCE.md` §3：原厂用 `bdwlan.<boardid>` 独立文件，
 内置射频 board_id=0x12、在用的 QCN9224 board_id=0x2（`wifi2@f00000`，`pcie1@18000000`，PERST GPIO47）。

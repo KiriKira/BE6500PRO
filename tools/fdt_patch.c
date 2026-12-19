@@ -213,6 +213,8 @@ int fdt_collect_reserved(const uint8_t *dtb, size_t len,
 	int depth = 0;
 	int in_rsvmem_at = -1;      /* depth at which the /reserved-memory node sits, else -1 */
 	uint32_t rm_addr_cells = 2, rm_size_cells = 2; /* reserved-memory defaults */
+	size_t child_first = 0;     /* first starts[] slot used by the current child */
+	int child_disabled = 0;     /* current child has status != "okay"/"ok" */
 	int rc;
 
 	if (out_n)
@@ -250,12 +252,24 @@ int fdt_collect_reserved(const uint8_t *dtb, size_t len,
 			size_t nlen = strnlen(name, end - pos);
 			depth++;
 			/* reserved-memory node is at depth 2 (/ -> reserved-memory). */
-			if (in_rsvmem_at < 0 &&
+			if (in_rsvmem_at < 0 && depth == 2 &&
 			    (strcmp(name, "reserved-memory") == 0 ||
 			     strncmp(name, "reserved-memory@", 16) == 0))
 				in_rsvmem_at = depth;
+			if (in_rsvmem_at >= 0 && depth == in_rsvmem_at + 1) {
+				child_first = n;
+				child_disabled = 0;
+			}
 			pos += ALIGN4(nlen + 1);
 		} else if (tok == FDT_END_NODE) {
+			/*
+			 * Like the kernel's fdt_scan_reserved_mem(), a child whose status
+			 * is not "okay"/"ok" reserves nothing: drop what it contributed.
+			 */
+			if (in_rsvmem_at >= 0 && depth == in_rsvmem_at + 1 && child_disabled) {
+				n = child_first;
+				child_disabled = 0;
+			}
 			if (in_rsvmem_at >= 0 && depth == in_rsvmem_at)
 				in_rsvmem_at = -1;
 			depth--;
@@ -284,6 +298,12 @@ int fdt_collect_reserved(const uint8_t *dtb, size_t len,
 				else if (strcmp(pname, "#size-cells") == 0 && plen == 4)
 					rm_size_cells = be32_load(pdata);
 			}
+
+			if (in_rsvmem_at >= 0 && depth == in_rsvmem_at + 1 &&
+			    strcmp(pname, "status") == 0 &&
+			    !((plen == 5 && memcmp(pdata, "okay", 5) == 0) ||
+			      (plen == 3 && memcmp(pdata, "ok", 3) == 0)))
+				child_disabled = 1;
 
 			/* reg on a direct child of reserved-memory = a reserved region. */
 			if (in_rsvmem_at >= 0 && depth == in_rsvmem_at + 1 &&

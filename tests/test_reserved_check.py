@@ -82,10 +82,14 @@ def build_dtb(reserved):
     st += _prop(strs, "#address-cells", struct.pack(">I", 2))
     st += _prop(strs, "#size-cells", struct.pack(">I", 2))
     st += _prop(strs, "ranges", b"")
-    for name, start, size in reserved:
+    for entry in reserved:
+        name, start, size = entry[:3]
+        status = entry[3] if len(entry) > 3 else None
         st += _begin(name)
         st += _prop(strs, "reg", _reg(start, size))
         st += _prop(strs, "no-map", b"")
+        if status is not None:
+            st += _prop(strs, "status", status.encode() + b"\x00")
         st += struct.pack(">I", FDT_END_NODE)
     st += struct.pack(">I", FDT_END_NODE)  # close reserved-memory
     st += struct.pack(">I", FDT_END_NODE)  # close root
@@ -159,6 +163,33 @@ def main():
         if needle not in r.stderr:
             print("FAIL: expected '%s' flagged unprotected\nSTDERR:%s" % (needle, r.stderr))
             sys.exit(1)
+
+    # q6 tiled by two ADJACENT nodes (as a SoC dtsi may split q6_region/etr):
+    # merged span covers the stock q6/wcss carveout -> accepted.
+    split = [x for x in FULL_RESERVED if x[0] != "q6@4a900000"]
+    split += [("q6_region@4a900000", 0x4A900000, 0x02000000),
+              ("q6_etr@4c900000", 0x4C900000, 0x01000000)]
+    run_check(loader, build_dtb(split), expect_ok=True)
+
+    # Same split but with a 1 MiB hole -> q6/wcss unprotected -> rejected.
+    holed = [x for x in FULL_RESERVED if x[0] != "q6@4a900000"]
+    holed += [("q6_region@4a900000", 0x4A900000, 0x02000000),
+              ("q6_etr@4ca00000", 0x4CA00000, 0x00F00000)]
+    r = run_check(loader, build_dtb(holed), expect_ok=False)
+    if "q6/wcss" not in r.stderr:
+        print("FAIL: expected 'q6/wcss' flagged unprotected\nSTDERR:%s" % r.stderr)
+        sys.exit(1)
+
+    # A status="disabled" node reserves nothing (kernel skips it) -> rejected.
+    dis = [x if x[0] != "dma_pool1@7f700000" else x + ("disabled",) for x in FULL_RESERVED]
+    r = run_check(loader, build_dtb(dis), expect_ok=False)
+    if "dma_pool1" not in r.stderr:
+        print("FAIL: expected disabled 'dma_pool1' flagged unprotected\nSTDERR:%s" % r.stderr)
+        sys.exit(1)
+
+    # Explicit status="okay" still counts -> accepted.
+    ok = [x if x[0] != "dma_pool1@7f700000" else x + ("okay",) for x in FULL_RESERVED]
+    run_check(loader, build_dtb(ok), expect_ok=True)
 
     print("test_reserved_check: ALL PASSED")
 

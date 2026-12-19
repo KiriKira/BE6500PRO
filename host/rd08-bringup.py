@@ -696,6 +696,57 @@ def cmd_boot_once(args: argparse.Namespace) -> int:
     raise SystemExit(f"ERROR: Timed out after {args.timeout}s waiting for router {args.host} SSH.")
 
 
+def remote_boot_id(args: argparse.Namespace) -> Optional[str]:
+    """Kernel boot_id: changes on every boot, unlike `uname -r` (same on a stock reboot)."""
+    try:
+        rc, out, _ = run_remote(args, "cat /proc/sys/kernel/random/boot_id", timeout=8.0)
+    except Exception:
+        return None
+    bid = out.strip()
+    return bid if rc == 0 and bid else None
+
+
+def cmd_wdt_canary(args: argparse.Namespace) -> int:
+    """Prove a KPSS WDT bite (stock wedged, IRQs masked) returns to stock, not download mode."""
+    before = remote_boot_id(args)
+    if not before:
+        raise SystemExit("ERROR: cannot read boot_id from the router (is it up and on stock?)")
+    print(f"==> boot_id before canary: {before}")
+    launch_cmd = (
+        f"(sleep 1; sh {REMOTE_BOOT_DIR}/kexec-safe-boot.sh wdt-canary {int(args.bite)}) "
+        ">/tmp/rd08-wdt-canary.log 2>&1 </dev/null &"
+    )
+    rc, _, err = run_remote(args, launch_cmd, timeout=20.0)
+    if rc != 0:
+        raise SystemExit(f"ERROR launching wdt-canary (rc={rc}): {err}")
+
+    start = time.monotonic()
+    print(f"==> Canary armed: expect a WDT reset in ~{args.bite}s, then a stock boot (polling up to {args.timeout}s)...")
+    time.sleep(float(args.bite) + 5.0)
+    no_bite_after = float(args.bite) + 30.0
+    while time.monotonic() - start < float(args.timeout):
+        bid = remote_boot_id(args)
+        if bid and bid != before:
+            print(f"==> Router is back on a new boot ({bid}); reading the canary result...")
+            rc, out, err = run_remote(args, f"sh {REMOTE_BOOT_DIR}/kexec-safe-boot.sh wdt-canary-result", timeout=45.0)
+            print(out.rstrip())
+            if err:
+                print(err.rstrip(), file=sys.stderr)
+            return rc
+        if bid == before and time.monotonic() - start > no_bite_after:
+            print("==> FAIL: still the same boot well past the bite deadline -- no WDT bite happened.")
+            rc, out, _ = run_remote(args, f"sh {REMOTE_BOOT_DIR}/kexec-safe-boot.sh wdt-canary-result; "
+                                          "cat /tmp/rd08-wdt-canary.log", timeout=45.0)
+            print(out.rstrip())
+            return 1
+        time.sleep(4)
+
+    raise SystemExit(
+        f"ERROR: the router did not come back within {args.timeout}s. It is most likely stuck in "
+        "Qualcomm download/crashdump mode: power-cycle it and do NOT run boot-once until this is fixed."
+    )
+
+
 def cmd_reboot_stock(args: argparse.Namespace) -> int:
     rc, out, err = run_remote(args, "/usr/sbin/rd08-reboot-stock", timeout=20.0)
     if out:
@@ -741,6 +792,15 @@ def build_parser() -> argparse.ArgumentParser:
     sp_dump.add_argument("--save", default=None)
 
     sub.add_parser("reboot-stock", help="Reboot cleanly from OpenWrt 6.18 back to stock MiWiFi")
+
+    sp_canary = sub.add_parser(
+        "wdt-canary",
+        help="Run before the first boot-once: prove a HW WDT bite (stock wedged) returns to stock, not download mode",
+    )
+    sp_canary.add_argument("--bite", type=int, default=10, choices=range(5, 31), metavar="5..30",
+                           help="WDT bite timeout in seconds (default 10)")
+    sp_canary.add_argument("--timeout", type=int, default=240,
+                           help="seconds to wait for the stock reboot (default 240)")
     return p
 
 
@@ -756,6 +816,7 @@ def main() -> int:
         "verify-618": cmd_verify_618,
         "dump-log": cmd_dump_log,
         "reboot-stock": cmd_reboot_stock,
+        "wdt-canary": cmd_wdt_canary,
     }
     return dispatch[args.command](args)
 

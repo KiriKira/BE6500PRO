@@ -105,6 +105,11 @@ jobs:
           [ -s "$IMAGE_IN" ] || { echo "ERROR: missing kernel image $IMAGE_IN" >&2; exit 1; }
           gzip -9c "$IMAGE_IN" > bundle/openwrt-boot/Image.gz
           cp -f "$KDIR/image-ipq5322-xiaomi-be6500-pro.dtb" bundle/openwrt-boot/rd08.dtb
+          # Gate: the DTB we ship must keep every stock firmware/TZ no-map region
+          # reserved. tzapp..q6 come from the tree's SoC dtsi, so only the real
+          # build output can prove it (the device re-checks before --exec).
+          python3 tests/check_stage2_dtb.py tests/bin/host-rd08-kexec-load \
+            "$IMAGE_IN" bundle/openwrt-boot/rd08.dtb
           cp -f /mnt/wrt/.config bundle/openwrt-boot/openwrt-6.18.config
           test -s bundle/openwrt-boot/Image.gz
           test -s bundle/openwrt-boot/rd08.dtb

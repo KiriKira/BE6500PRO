@@ -17,7 +17,7 @@ PR #1 提供了一次独立逆向取证。按"只采纳证据、不采纳推论"
 
 ## 1. Wi-Fi 可行性（第一优先级，go/no-go）
 
-**结论：GO —— 无硬堵。** hermes 已按请求从原厂只读取证全部 5 项（见 PR #1 新增的 `WIFI_BRINGUP_EVIDENCE.md`），逐条核对后设备专属参数全部与本仓库一致。
+**结论：GO —— 无硬堵。** hermes 已按请求从原厂只读取证全部 5 项（原始取证见 PR #1 的 `docs/WIFI_BRINGUP_EVIDENCE.md`，该文件随 PR #1 合入、不在本 PR 内；下表已摘录全部结论），逐条核对后设备专属参数全部与本仓库一致。
 
 ### 1.1 原厂取证核对结果
 
@@ -43,7 +43,7 @@ PR #1 提供了一次独立逆向取证。按"只采纳证据、不采纳推论"
 剩余项（均非"永远点不亮"）：
 - **（上机验证）** Q6/WCSS 在 kexec 后的 PAS 重新认证 —— 缓解：quiesce 先 `echo stop` 让三个 remoteproc 干净下线。
 - **（上机验证）** QCN9224 / PCIe RC 在 stage-2 的重新 probe（PERST GPIO47）—— 缓解：quiesce 先 `remove` 端点，6.18 qcom-pcie 驱动 probe 时重跑控制器初始化并拉 PERST。
-- **（编译期，已闭环）** 权威板数据：hermes 已从原厂只读取出 `bdwlan.b12`（内置 0x12，63,488 B）与 `qcn9224/bdwlan.b0002`（QCN 0x2，100,352 B），经 sha256 字节级核对后入库为 `openwrt/wifi-board/board-xiaomi_be6500-pro.{ipq5332,qcn9274}`（校验和/来源见 `README.blobs.md`）。`apply-rd08-port.sh` 默认直接用这组精确校准生成 `ipq-wifi-xiaomi_be6500-pro`；gl-be6500（QCN board-id 21）仅作缺档时的安全网回退并告警。
+- **（编译期，已闭环）** 权威板数据：hermes 已从原厂只读取出 `bdwlan.b12`（内置 0x12，63,488 B）与 `qcn9224/bdwlan.b0002`（QCN 0x2，100,352 B），经 sha256 字节级核对后入库为 `openwrt/wifi-board/board-xiaomi_be6500-pro.{ipq5332,qcn9274}`（校验和/来源见 `README.blobs.md`）。注意它们是**原始 bdwlan BDF，不是 board-2.bin**：`apply-rd08-port.sh` 用 `openwrt/scripts/ath12k-board2.py` 把它们封装成 ath12k 的 board-2.bin（条目名 `bus=ahb,qmi-chip-id=0,qmi-board-id=18` / `bus=pci,qmi-chip-id=0,qmi-board-id=2`），并另装原始 BDF 为 `board.bin` 兜底（见 §7.2）；gl-be6500（QCN board-id 21）仅作缺档时的安全网回退并告警。
 
 ---
 
@@ -68,13 +68,13 @@ PR #1 提供了一次独立逆向取证。按"只采纳证据、不采纳推论"
 并新增**自动化比对**：`tools/fdt_patch.c` 增 `fdt_collect_reserved()`（解析 `/memreserve` + `/reserved-memory`），`rd08-kexec-load` 增 `--check-reserved` 模式与 `--exec` 内置校验，对照一张原厂 no-map 必保表（`g_required_reserved[]`，源自原厂 FDT 证据）。`kexec-safe-boot.sh` 预检会调用它；任一区未保护即拒绝引导。测试见 `tests/test_reserved_check.py`。
 
 ### P0-4 DMA 静默（对应 PR 的 R3）
-- `kmod/rd08_kexec.c`：`device_shutdown()` 前把 `kexec_in_progress`（kallsyms 解析）置 1，使原厂 `pci_device_shutdown()` 清各 PCIe 端点的 Bus Master（否则 QCN9274/9224 的 DMA 不会被清）。
+- `kmod/rd08_kexec.c`：`device_shutdown()` 前把 `kexec_in_progress`（kallsyms 解析；5.4 里是 1 字节 `bool`，只写 1 字节，见 §7.1）置 1，使原厂 `pci_device_shutdown()` 清各 PCIe 端点的 Bus Master（否则 QCN9274/9224 的 DMA 不会被清）。
 - `device_shutdown` 符号缺失且未显式 `--skip-dev-shutdown` 时**拒绝引导**（原来静默跳过）。
 - `scripts/kexec-safe-boot.sh`：`quiesce` 增加 remoteproc stop、PCIe wifi 端点 remove、`lsmod`/`rmmod`/`lspci` 结果写入 `last_boot.log`（原来全部 `2>/dev/null` 吞掉）。
 
 ### P0-5 可诊断性
 - 飞行黑匣子页 `0x57f00000` 现已在 6.18 DTS 标记 `no-map`，使 6.18 启动后崩溃也不会覆写它。
-- （权衡）未新增 WDT 自检 ioctl：要让它真实验证"bite 能复位回原厂"，必须与真实 kexec 一样离线全部副核并关中断，否则原厂 watchdog worker 仍会喂狗，复杂度近乎一次 mini-kexec。改为依赖"强制 WDT + dead-man + 金丝雀首跳"，并建议首次真机先只读验证黑匣子跨复位（见 §4）。
+- WDT 咬复位自检（第二轮补上，见 §7.3）：`kexec-safe-boot.sh wdt-canary` 离线副核、关中断、按 EXEC 同样的方式武装 KPSS WDT 后自旋，验证"bite 能复位回原厂、而不是落进高通 download 模式"，并顺带验证 `0x57f00000` 能否跨复位保留。
 
 ### P0-6 ramoops 压缩记录
 `scripts/kexec-safe-boot.sh` 与 loader 默认 cmdline 加 `pstore.compress=none`，使 6.18 的 oops/panic 记录保持明文、`ramoops-dump` 可直接读（避免给静态 musl 工具引入 zlib 依赖）。
@@ -100,17 +100,18 @@ PR #1 提供了一次独立逆向取证。按"只采纳证据、不采纳推论"
 
 ## 4. 建议的上机顺序（成本从低到高）
 
-1. 修完后先跑 `make test`（已全绿）与真机 `kmod-dry-run`（校验 WDT MMIO 映射与黑匣子线性映射）。
-2. 真机只读验证：`boot-once` 前先确认黑匣子能跨一次普通热重启保留（排除 `0x57f00000`/ramoops 被原厂启动覆写的疑虑）。
-3. **金丝雀首跳**：首个 6.18 镜像不带 ath12k/PPE，preinit 写标记即 `reboot`，先验证 kexec 路径 + WDT 回滚本身。
-4. 金丝雀通过后，再带 Wi-Fi，`boot-once --timeout 300`，用 `dump-log` 看黑匣子 + ramoops + preinit/diag。
+1. 修完后先跑 `make test`（已全绿）与真机 `kmod-dry-run`（校验 WDT MMIO 映射与黑匣子线性映射；看 dmesg 里 `kexec_in_progress` / `__cpu_online_mask` 是否解析到）。
+2. **WDT 咬复位自检**：`host/rd08-bringup.py wdt-canary`（或真机 `kexec-safe-boot.sh wdt-canary 10`，回原厂后 `wdt-canary-result`）。**不通过就不要 boot-once**：说明一旦 6.18 挂死，WDT 救不回来。
+3. 真机只读验证：`boot-once` 前先确认黑匣子能跨一次普通热重启保留（排除 `0x57f00000`/ramoops 被原厂启动覆写的疑虑）。
+4. **金丝雀首跳**：首个 6.18 镜像不带 ath12k/PPE，preinit 写标记即 `reboot`，先验证 kexec 路径 + WDT 回滚本身。
+5. 金丝雀通过后，再带 Wi-Fi，`boot-once --timeout 300`，用 `dump-log` 看黑匣子 + ramoops + preinit/diag。
 
 ---
 
 ## 5. 已知限制 / 后续项
 
-- Wi-Fi 的 5 项原厂参数确认（见 §1）未完成，已 `@hermes` 请求；**这是 go/no-go 的决定因素**。
-- WDT 自检 ioctl、`ramoops-dump` 的 zlib 解压、host SSH host-key 固定（防 MITM）、CI pin ImmortalWrt commit 与工具链 SHA256 —— 均为后续项，本轮未做。
+- Wi-Fi 的 5 项原厂参数已全部取证核对（§1，结论 GO）；剩余只有上机项（PAS 重新认证、PCIe 重新 probe、ath12k 实际选中哪个板数据条目）。
+- `ramoops-dump` 的 zlib 解压、host SSH host-key 固定（防 MITM）、CI pin ImmortalWrt commit 与工具链 SHA256 —— 均为后续项，本轮未做。
 - 飞行黑匣子写的是 `0x57f00000` 这块原厂运行时的活页；跳转前写它属于拆除前动作，低风险，但"更干净"的做法是改为分配页 + `/memreserve`，列为后续改进。
 
 ---
@@ -126,3 +127,33 @@ PR #1 提供了一次独立逆向取证。按"只采纳证据、不采纳推论"
 | R5 | reserved-memory **确有缺失**，已补 no-map + `--check-reserved` 自动比对（§P0-3） |
 | R6 | UBIFS 跨版本风险低（格式版本 5、沿用 superblock 压缩器、断电容忍）；跳转前 `sync`，不强制 remount-ro（黑匣子日志需保持可写） |
 | R7 | `SW_TTBR0_PAN` 包装器无竞态，与上游一致 |
+
+---
+
+## 7. 第二轮 review 的 P0 修复
+
+第二轮 review 在本 PR 上发现 4 个上机前必须处理的问题，修复如下。
+
+### 7.1 `kexec_in_progress` 写宽度
+5.4 的声明是 `extern bool kexec_in_progress;`（1 字节），原代码按 `int` 写了 4 字节（反汇编 `str w1,[x0]`），会踩到链接器放在它后面的 3 个字节，而且发生在 `device_shutdown()` 之前。改为 `volatile uint8_t` 单字节写（反汇编已确认为 `strb w1,[x0]`）。
+另外 `kexec_in_progress` / `__cpu_online_mask` 是数据符号，只有原厂开了 `CONFIG_KALLSYMS_ALL`（前者还要 `CONFIG_KEXEC_CORE`）才查得到；查不到时对应步骤会被静默跳过。现在模块加载时与 `kmod-dry-run` 都会把解析结果打到 dmesg（`kmod-dry-run` 会显示），查不到时给出 WARNING。
+
+### 7.2 Wi-Fi 板数据格式
+入库的两个 blob 是原始 bdwlan BDF（开头 `01 00 78 03…` / `01 00 04 04…`，没有 `QCA-ATH12K-BOARD` 魔数）。ipq-wifi 把 src 文件装成 ath12k 的 `board-2.bin`，ath12k 会以 "invalid board magic" 拒绝，Wi-Fi 起不来，比回退到 gl-be6500 还差。
+- 新增 `openwrt/scripts/ath12k-board2.py`（仅用标准库）：按 ath12k `board-2.bin` 容器格式（与 ath12k-bdencoder 相同）封装原始 BDF。它的 `lookup` 逐行复刻驱动的查找循环（含长度校验），所以 lookup 通过就是驱动能查到。
+- `apply-rd08-port.sh`：把原始 BDF 封装成 board-2.bin，条目名就是 ath12k 构造的名字（`bus=ahb,qmi-chip-id=0,qmi-board-id=18`、`bus=pci,qmi-chip-id=0,qmi-board-id=2`；chip_id 0 来自原厂 cnss 日志，可用 `RD08_WIFI_CHIP_ID` 覆盖），封装后立即用 lookup 自检。另把原始 BDF 装成 `board.bin`：board-2.bin 没有匹配条目时 ath12k 会退回读它（board API 1）。构建日志会列出 gl-be6500 容器的条目名用于交叉核对，chip-id 格式不一致时告警。
+- 测试：`tests/test_wifi_board_data.py` 校验 blob 的 sha256、容器格式、错名拒绝，并对一棵假的 immortalwrt 树真跑 `apply-rd08-port.sh`，检查装出来的文件驱动能读。
+
+### 7.3 WDT 咬复位自检（download 模式风险）
+kexec 不走 reboot notifier。如果 WDT 咬复位时高通 download（crashdump）cookie 还在，板子会停在 download 模式，而不是回到原厂。这可能就是 Trial #2 一直挂着的原因，目前**未验证**。新增可重复的真机自检：
+- 模块新增 `RD08_KEXEC_IOC_WDT_CANARY`：在 `0x57f00000` 写入带时间戳的金丝雀页 → 关中断 → 按 EXEC 同样的参数武装 KPSS WDT（BARK = bite − 1 s）→ 自旋。超过 bite + 10 s 还没复位，就恢复 WDT 寄存器和借用的 RAM 字节，返回 `-ETIMEDOUT`，不留后遗症。
+- loader 新增 `--wdt-canary <5..30>`：离线 CPU1–7（否则 procd 会在副核上继续喂狗），然后调用 ioctl；没复位时把副核重新上线。
+- `kexec-safe-boot.sh wdt-canary [sec]` / `wdt-canary-result`：用 `boot_id` 判断是否真的发生了复位，并检查 `0x57f00000` 是否跨复位保留；auto-boot 开启时拒绝执行；`status` 会显示自检状态。
+- `host/rd08-bringup.py wdt-canary`：一键执行，用 `boot_id`（而不是 `uname -r`）判断是否重启；超时未回来就提示多半卡在 download 模式、需要断电重启。
+- 为免"没咬 → 关中断太久 → 原厂 lockup 检测 panic 重启"被误判为 PASS，自检前会关掉 `softlockup_panic`/`hung_task_panic`/`panic_on_rcu_stall`；重启后找不到带本次时间戳的金丝雀页时只报 `PASS (unconfirmed)`。
+- 判读：PASS 说明在不经过 `device_shutdown` 的条件下 bite 能回原厂（`device_shutdown` 只可能清掉 download cookie、不会设置它，所以 kexec 路径不会更差）。FAIL 则在修好之前不要 boot-once。
+
+### 7.4 reserved-memory 校验
+- `verify_stage2_reserved()` 先合并相互重叠或首尾相接的保留区，再判断覆盖。原来要求单个节点完整覆盖，dtsi 把 q6 拆成相邻的几个节点时会误报。
+- `fdt_collect_reserved()` 与内核一样忽略 `status` 不是 `okay`/`ok` 的子节点（原厂 FDT 里就有 disabled 的保留节点），只认深度为 2 的 `/reserved-memory`。
+- CI 新增门禁 `tests/check_stage2_dtb.py`：对**实际构建出的** DTB 跑 `--check-reserved`。tzapp…q6 这几段由 immortalwrt 树的 SoC dtsi 提供，只有这样才能验证。不通过就不产出 bundle；如果失败，在本仓库 DTS 里按失败信息补显式节点。

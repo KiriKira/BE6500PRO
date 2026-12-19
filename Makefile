@@ -46,6 +46,8 @@ test: all $(TEST_BIN_DIR)/test_fdt_patch $(TEST_BIN_DIR)/host-ramoops-dump $(TES
 	python3 $(REPO_ROOT)/tests/test_kexec_dryrun.py $(TEST_BIN_DIR)/host-rd08-kexec-load
 	@echo "==> 5b. Running stage-2 reserved-memory (--check-reserved) tests..."
 	python3 $(REPO_ROOT)/tests/test_reserved_check.py $(TEST_BIN_DIR)/host-rd08-kexec-load
+	@echo "==> 5c. Running ath12k board-2.bin / RD08 Wi-Fi board-data tests..."
+	python3 $(REPO_ROOT)/tests/test_wifi_board_data.py
 	@echo "==> 6. Running kexec-safe-boot.sh rollback & escape state-machine tests..."
 	python3 $(REPO_ROOT)/tests/test_safe_boot.py $(REPO_ROOT)/scripts/kexec-safe-boot.sh
 	@echo "==> 7. Running host/rd08-bringup.py offline CLI & bundle tests..."

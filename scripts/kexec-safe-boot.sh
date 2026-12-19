@@ -9,6 +9,8 @@ TRIAL_FLAG="$STATE_DIR/kexec_trial"
 AUTO_ENABLED_FLAG="$STATE_DIR/auto_boot_enabled"
 AUTO_DISABLED_FLAG="$STATE_DIR/auto_boot_disabled"
 LAST_BOOT_LOG="$STATE_DIR/last_boot.log"
+WDT_CANARY_FLAG="$STATE_DIR/wdt_canary"
+KEXEC_DEV="${KEXEC_DEV:-/dev/rd08_kexec}"
 WDT_SEC="${WDT_SEC:-30}"
 GRACE_SEC="${GRACE_SEC:-20}"
 # Userspace dead-man: if the script wedges (a quiesce command sleeps, or we are
@@ -137,6 +139,13 @@ cmd_status() {
 	else
 		echo "TRIAL_FLAG=ABSENT"
 	fi
+	if [ -f "$WDT_CANARY_FLAG" ]; then
+		echo "WDT_CANARY=PENDING ($(head -n 1 "$WDT_CANARY_FLAG" 2>/dev/null || true)) -> run wdt-canary-result"
+	elif [ -f "$WDT_CANARY_FLAG.done" ]; then
+		echo "WDT_CANARY=DONE ($(tail -n 1 "$WDT_CANARY_FLAG.done" 2>/dev/null || true))"
+	else
+		echo "WDT_CANARY=NEVER-RUN (run wdt-canary before the first boot-once)"
+	fi
 	echo "=== Storage Space ==="
 	df -h /data/other /data/other_vol 2>/dev/null || true
 	echo "=== Loaded kexec module ==="
@@ -249,11 +258,113 @@ cmd_kmod_dry_run() {
 			--cmdline "$CMDLINE_DEFAULT" --kmod-dry-run
 	fi
 
-	dmesg | grep 'rd08_kexec' | tail -n 10 || true
+	dmesg | grep 'rd08_kexec' | tail -n 16 || true
 	if [ "$loaded_here" = "1" ]; then
 		rmmod rd08_kexec 2>/dev/null || true
 	fi
 	[ "$KERNEL_RAW" = "/tmp/rd08-Image" ] && rm -f "$KERNEL_RAW"
+}
+
+current_boot_id() {
+	cat /proc/sys/kernel/random/boot_id 2>/dev/null || echo unknown
+}
+
+# WDT bite canary: wedge stock the way EXEC leaves it after `msr daifset`
+# (IRQs masked, CPU0 only, nobody petting) and let the KPSS WDT bite. PASS =
+# the board resets and STOCK boots by itself. FAIL = it never comes back (stuck
+# in Qualcomm download/crashdump mode -> power-cycle) or no bite at all. The
+# rollback design depends on PASS, so run this before the first boot-once.
+cmd_wdt_canary() {
+	local sec="${1:-10}"
+	local loader="$BOOT_DIR/rd08-kexec-load"
+	local ko="$BOOT_DIR/rd08_kexec.ko"
+	local rc=0
+
+	case "$sec" in
+		''|*[!0-9]*) echo "ERROR: bite seconds must be a number (5..30)" >&2; return 2 ;;
+	esac
+	[ -x "$loader" ] || { echo "ERROR: missing $loader" >&2; return 1; }
+	[ -f "$ko" ] || { echo "ERROR: missing $ko" >&2; return 1; }
+	if [ -f "$AUTO_ENABLED_FLAG" ]; then
+		echo "ERROR: auto-boot is enabled; run 'disable-auto' first so the post-reset boot stays in stock" >&2
+		return 1
+	fi
+	mkdir -p "$STATE_DIR"
+	if ! lsmod 2>/dev/null | grep -q '^rd08_kexec '; then
+		insmod "$ko" || return 1
+	fi
+	[ -c "$KEXEC_DEV" ] || { echo "ERROR: $KEXEC_DEV missing after insmod" >&2; return 1; }
+
+	# A no-bite timeout keeps IRQs masked for bite+10s. Keep the stock lockup
+	# detectors from turning that into a panic reboot that would look like a PASS.
+	for knob in softlockup_panic hung_task_panic panic_on_rcu_stall; do
+		[ -w "/proc/sys/kernel/$knob" ] && echo 0 > "/proc/sys/kernel/$knob" 2>/dev/null || true
+	done
+	echo "armed $(date +%s) boot_id=$(current_boot_id) bite=${sec}s" > "$WDT_CANARY_FLAG"
+	sync
+	log "WDT canary: masking IRQs on CPU0 and letting the KPSS WDT bite in ${sec}s."
+	log "  PASS: the board resets and STOCK boots by itself -> then run: $0 wdt-canary-result"
+	log "  FAIL: no stock boot within ~3 min (download mode) -> power-cycle; do NOT boot-once"
+	sync
+	"$loader" --wdt-canary "$sec" || rc=$?
+	# Only reached when no bite happened.
+	echo "returned rc=$rc $(date +%s)" >> "$WDT_CANARY_FLAG"
+	sync
+	log "WDT canary FAILED: the loader returned (rc=$rc) without a reset."
+	dmesg | grep 'rd08_kexec' | tail -n 5 || true
+	return 1
+}
+
+cmd_wdt_canary_result() {
+	local dumper="$BOOT_DIR/ramoops-dump"
+	local ko="$BOOT_DIR/rd08_kexec.ko"
+	local loaded_here=0 out="" armed_boot="" armed_ts="" ts="" verdict="" now_boot
+
+	if [ ! -f "$WDT_CANARY_FLAG" ]; then
+		echo "No pending WDT canary ($WDT_CANARY_FLAG missing)." >&2
+		return 1
+	fi
+	cat "$WDT_CANARY_FLAG"
+	if grep -q '^returned' "$WDT_CANARY_FLAG"; then
+		echo "RESULT: FAIL - no WDT bite (the loader returned). The HW WDT rollback net is NOT effective."
+		mv "$WDT_CANARY_FLAG" "$WDT_CANARY_FLAG.done" 2>/dev/null || true
+		echo "result FAIL-no-bite $(date +%s)" >> "$WDT_CANARY_FLAG.done" 2>/dev/null || true
+		return 1
+	fi
+	armed_boot="$(sed -n 's/.*boot_id=\([^ ]*\).*/\1/p' "$WDT_CANARY_FLAG" | head -n 1)"
+	armed_ts="$(awk 'NR==1 {print $2}' "$WDT_CANARY_FLAG")"
+	now_boot="$(current_boot_id)"
+	if [ "$armed_boot" = "$now_boot" ]; then
+		echo "RESULT: PENDING - still the boot that armed the canary (no reset yet)."
+		return 1
+	fi
+
+	if [ -x "$dumper" ] && [ -f "$ko" ]; then
+		if ! lsmod 2>/dev/null | grep -q '^rd08_kexec '; then
+			insmod "$ko" 2>/dev/null && loaded_here=1 || true
+		fi
+		out="$("$dumper" --kexec-dev "$KEXEC_DEV" --addr 0x57f00000 --dump-trace 2>&1)" || true
+		echo "$out"
+		[ "$loaded_here" = "1" ] && rmmod rd08_kexec 2>/dev/null || true
+	fi
+
+	ts="$(echo "$out" | sed -n 's/.*canary_ts *: *\([0-9][0-9]*\).*/\1/p' | head -n 1)"
+	if echo "$out" | grep -q 'WDT_CANARY' && [ -n "$ts" ] && [ -n "$armed_ts" ] &&
+	   [ "$ts" -ge "$armed_ts" ] 2>/dev/null && [ "$((ts - armed_ts))" -le 120 ]; then
+		verdict="PASS"
+		echo "RESULT: PASS - a KPSS WDT bite with IRQs masked reset the board back into stock ($(uname -r))."
+		echo "        Low flight-recorder page 0x57f00000 SURVIVED the reset (stamp $ts)."
+	else
+		verdict="PASS-unconfirmed"
+		echo "RESULT: PASS (unconfirmed) - the board rebooted into stock ($(uname -r)), but the canary"
+		echo "        stamp at 0x57f00000 did not survive, so a reset from another source cannot be fully"
+		echo "        excluded (lockup panics were disabled first, so a WDT reset is most likely)."
+		echo "        Either way the low flight recorder cannot be relied on across a WDT reset."
+	fi
+	mv "$WDT_CANARY_FLAG" "$WDT_CANARY_FLAG.done" 2>/dev/null || true
+	echo "result $verdict $(date +%s)" >> "$WDT_CANARY_FLAG.done" 2>/dev/null || true
+	sync
+	return 0
 }
 
 quiesce_stock_services() {
@@ -563,8 +674,10 @@ case "$subcmd" in
 	disable-auto) cmd_disable_auto ;;
 	dump-log)     cmd_dump_log ;;
 	clear-trial)  cmd_clear_trial ;;
+	wdt-canary)   cmd_wdt_canary "$@" ;;
+	wdt-canary-result) cmd_wdt_canary_result ;;
 	*)
-		echo "Usage: $0 {status|test-abi|test-persist|kmod-dry-run|dry-run|boot-once|auto-boot|enable-auto|disable-auto|dump-log|clear-trial}"
+		echo "Usage: $0 {status|test-abi|test-persist|kmod-dry-run|dry-run|boot-once|auto-boot|enable-auto|disable-auto|dump-log|clear-trial|wdt-canary [sec]|wdt-canary-result}"
 		exit 2
 		;;
 esac

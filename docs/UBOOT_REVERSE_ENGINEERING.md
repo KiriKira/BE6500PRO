@@ -183,7 +183,7 @@ System RAM          40000000-49afffff / 4d300000-4dafffff / 4ec00000-51dfffff
 dma_pool1           0x7f700000 - 0x7fffffff        (no-map)
 ```
 
-> 注意：`0x4ec00000-0x51dfffff`、`0x55000000-0x561fffff` 在 `/proc/iomem` 里显示为 `System RAM`，但同一区间在 FDT 的 `reserved-memory` 中是 `qcn9224_pcie*` / `rsvd*`。即 **iomem 的 "System RAM" 不等于 "可自由分配"**——判断保留区必须以 FDT `reserved-memory` 为准，不能只看 iomem。
+> 注意：`0x4ec00000-0x51dfffff` 在 `/proc/iomem` 里显示为 `System RAM`，但同一区间在 FDT 的 `reserved-memory` 中是（disabled 的）`qcn9224_pcie0`。即 **iomem 的 "System RAM" 不等于 "可自由分配"**——判断保留区必须以 FDT `reserved-memory` 为准，不能只看 iomem。（`0x55000000-0x561fffff` 则确实是空闲 RAM：`qcn9224_pcie1` 止于 `0x55000000`，`rsvd1` 起于 `0x56200000`。）
 
 ### 7.3 PSCI / secondary core 事实
 

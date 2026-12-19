@@ -33,7 +33,7 @@ def main() -> None:
     # 2. --help CLI exit 0
     res = subprocess.run([sys.executable, str(script), "--help"], capture_output=True, text=True, check=False)
     assert res.returncode == 0, res.stderr
-    for sub in ["fetch", "stage", "preflight", "boot-once", "verify-618", "dump-log", "reboot-stock"]:
+    for sub in ["fetch", "stage", "preflight", "boot-once", "verify-618", "dump-log", "reboot-stock", "wdt-canary"]:
         assert sub in res.stdout, f"Missing subcommand {sub} in help"
 
     mod = load_module(script)
@@ -46,6 +46,49 @@ def main() -> None:
     assert ns.skip_syscore is False
     assert ns.no_rmmod is True
     assert ns.timeout == 180
+
+    # 3b. wdt-canary: PASS only on a NEW boot_id; same boot past the deadline = no bite.
+    ns = parser.parse_args(["--password", "x", "wdt-canary", "--bite", "7"])
+    assert ns.bite == 7 and ns.timeout == 240
+
+    class FakeTime:
+        def __init__(self):
+            self.t = 0.0
+
+        def sleep(self, s):
+            self.t += s
+
+        def monotonic(self):
+            return self.t
+
+    def run_canary(boot_ids):
+        seq = iter(boot_ids)
+        cmds = []
+
+        def fake_run_remote(args, cmd, stdin_bytes=None, timeout=120.0):
+            cmds.append(cmd)
+            if "boot_id" in cmd:
+                v = next(seq)
+                if v is None:
+                    raise OSError("router down")
+                return 0, v + "\n", ""
+            if "wdt-canary-result" in cmd:
+                return 0, "RESULT: PASS", ""
+            return 0, "", ""
+
+        saved = (mod.run_remote, mod.time)
+        mod.run_remote, mod.time = fake_run_remote, FakeTime()
+        try:
+            return mod.cmd_wdt_canary(ns), cmds
+        finally:
+            mod.run_remote, mod.time = saved
+
+    rc, cmds = run_canary(["AAA", None, None, "BBB"])
+    assert rc == 0, cmds
+    assert any("kexec-safe-boot.sh wdt-canary 7" in c for c in cmds), cmds
+    assert any("wdt-canary-result" in c for c in cmds), cmds
+    rc, cmds = run_canary(["AAA"] + ["AAA"] * 20)
+    assert rc == 1, cmds
 
     # 4. Bundle validation (incomplete vs complete + tarball unpacking)
     with tempfile.TemporaryDirectory() as tmp:

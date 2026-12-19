@@ -35,7 +35,7 @@ rd08-kexec-openwrt/
 ├── scripts/
 │   ├── setup-toolchain.sh              # 下载/校验 Bootlin aarch64-musl 独立交叉工具链
 │   ├── seed-stock-config.sh            # 提取原厂 Wi-Fi / PPPoE / root 哈希到隔离 6.18 overlay (0600 仅存路由器本地)
-│   └── kexec-safe-boot.sh              # BusyBox ash 总控脚本 (status/test-abi/test-persist/kmod-dry-run/dry-run/boot-once/auto-boot/dump-log)
+│   └── kexec-safe-boot.sh              # BusyBox ash 总控脚本 (status/test-abi/test-persist/kmod-dry-run/dry-run/wdt-canary/boot-once/auto-boot/dump-log)
 ├── openwrt/
 │   ├── dts/ipq5322-xiaomi-be6500-pro.dts # 1GB RAM + ramoops@7e000000 + GPIO39/37 LED + QCA8386 + ath12k
 │   ├── config/rd08-ebpf.config         # Linux 6.18 BTF/eBPF/CO-RE + firewall4(nftables) + bpftool/tc-bpf (代理程序由 mi-singbox 等独立投放)
@@ -92,6 +92,11 @@ make test
 # 4. 零断网执行全部只读预检 (status / test-abi / dry-run / test-persist / kmod-dry-run)
 ./host/rd08-bringup.py --password <ssh_pw> preflight
 
-# 5. 单次跳转试飞 6.18 并自动轮询验收（若回退 5.4 则自动拉回 4 层排障日志）
+# 5. 首次 boot-once 之前必做：WDT 咬复位自检（会重启路由器一次）。
+#    验证"原厂关中断挂死 + 无人喂狗"时 KPSS WDT 能复位回原厂，而不是落进高通 download 模式；
+#    不通过（路由器不回来，需要断电重启）就不要 boot-once。详见 docs/REVIEW_FIXES.md §7.3
+./host/rd08-bringup.py --password <ssh_pw> wdt-canary
+
+# 6. 单次跳转试飞 6.18 并自动轮询验收（若回退 5.4 则自动拉回 4 层排障日志）
 ./host/rd08-bringup.py --password <ssh_pw> boot-once
 ```
