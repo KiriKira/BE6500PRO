@@ -331,8 +331,9 @@ cmd_wdt_canary() {
 	echo "armed $(date +%s) boot_id=$(current_boot_id) bite=${sec}s" > "$WDT_CANARY_FLAG"
 	sync
 	log "WDT canary: allocating owned trace page, masking IRQs on CPU0, and letting KPSS WDT bite in ${sec}s."
-	log "  PASS: warm reset into STOCK with the canary stamp surviving (fixed low page and/or owned page) -> run: $0 wdt-canary-result"
-	log "  FAIL/INCONCLUSIVE: hangs (download mode -> power-cycle) or trace lost -> do NOT boot-once"
+	log "  Expected: a warm reset into STOCK, then run: $0 wdt-canary-result"
+	log "    (best obtainable result: INCONCLUSIVE rc=2 with trace_preserved=yes; stock 5.4 cannot report the reset source)"
+	log "  Do NOT boot-once if no bite arrives (FAIL) or the router never comes back (download mode -> power-cycle)"
 	sync
 	"$loader" --wdt-canary "$sec" --canary-file "$WDT_CANARY_META" || rc=$?
 

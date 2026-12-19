@@ -892,7 +892,17 @@ int main(int argc, char **argv)
 		 * the expanded DTB, and persist trace_pa + attempt_id before jumping.
 		 */
 		memset(&kst, 0, sizeof(kst));
-		if (ioctl(kfd, RD08_KEXEC_IOC_STATUS, &kst) == 0 && kst.trace_pa != 0ULL) {
+		if (ioctl(kfd, RD08_KEXEC_IOC_STATUS, &kst) != 0 || kst.trace_pa == 0ULL) {
+			/* SET_BOOT always allocates the owned page; without it there is
+			 * nothing to /memreserve/ and no last_trace_pa to write. */
+			fprintf(stderr, "ERROR: module reported no owned trace page after SET_BOOT; "
+			        "refusing to continue without a reserved flight recorder\n");
+			ioctl(kfd, RD08_KEXEC_IOC_RESET, 0);
+			close(kfd);
+			if (do_exec) reonline_secondary_cpus();
+			return 1;
+		}
+		{
 			uint8_t *dtb_with_trace = NULL;
 			size_t dtb_with_trace_len = 0;
 

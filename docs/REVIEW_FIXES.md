@@ -239,3 +239,9 @@ kexec 不走 reboot notifier。如果 WDT 咬复位时高通 download（crashdum
    - `kmod/rd08_kexec.c` 新增 `g_ioctl_latch`（LL/SC 原子锁），串行化同一打开 fd 上的并发 `ioctl`（并发进入返回 `-EBUSY`）。
    - `openwrt/files/lib/preinit/75_rd08_isolated_overlay` 移除找不到 `${RD08_UBI_VOL:-data}` 卷时盲目回退 `${ubi_dev}_0` 的兜底，避免误挂载未知 UBI 卷。
    - `.github/workflows/build-rd08-6.18.yml` 新增 `pull_request` 触发的轻量 `stage1-tests` 任务（含 `qemu-aarch64` kmod harness），重型 `build-rd08` 保持仅在 `push: main` 与 `workflow_dispatch` 运行。
+
+## 12. §11 的残留收尾
+
+1. `kexec-safe-boot.sh wdt-canary` 的提示日志去掉了遗留的 `PASS ... (fixed low page and/or owned page)`，改为说明：能拿到的最好结果是 `INCONCLUSIVE rc=2` + `trace_preserved=yes`；没咬（FAIL）或路由器回不来时不要 boot-once。
+2. README 第 5 步改为按退出码判断 canary 结果（2 / 4 / 1 或回不来），不再写「不通过就不要 boot-once」。README 目录树与 `docs/ARCHITECTURE.md` 中把 `0x57f00000` 当主黑匣子的描述，改为模块自有页 + `attempt_id`。
+3. `rd08-kexec-load` 在 `SET_BOOT` 之后如果 `STATUS` 失败或 `trace_pa == 0`，直接报错、复位模块并恢复副核，不再静默跳过 `/memreserve/` 和 `last_trace_pa`。
