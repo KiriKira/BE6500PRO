@@ -46,6 +46,7 @@ typedef signed long long int64_t;
 #define RD08_STAGE_TRAMP_MMU_OFF  7U
 #define RD08_STAGE_TRAMP_COPIED   8U
 #define RD08_STAGE_TRAMP_JUMPING  9U
+#define RD08_STAGE_WDT_CANARY     15U  /* WDT bite canary armed; only a WDT reset ends it */
 
 struct rd08_kexec_trace {
 	uint32_t magic;        /* +0x00 */
@@ -123,6 +124,29 @@ struct rd08_kexec_status {
 	uint64_t idmap_pgd_pa;
 };
 
+/*
+ * WDT bite canary (diagnostic only, never part of a boot). Answers the one
+ * question the rollback design rests on: when the stock kernel is wedged with
+ * IRQs masked and nobody pets the KPSS WDT, does the bite reset the board back
+ * into stock firmware -- or does it land in Qualcomm download/crashdump mode?
+ * The module stamps the low flight-recorder page (stage RD08_STAGE_WDT_CANARY,
+ * canary_ts = stamp), masks IRQs, arms the WDT exactly the way EXEC does
+ * (BARK = bite - 1 s, BITE = bite_sec) and spins. It returns only if NO bite
+ * arrived within bite_sec + RD08_WDT_CANARY_GRACE_SEC: it then restores the
+ * WDT registers and the borrowed RAM bytes and fails with -ETIMEDOUT.
+ * Secondary CPUs must be offline (otherwise procd keeps petting from them).
+ */
+#define RD08_WDT_CANARY_MAGIC     0x57444343U /* "CCDW" LE */
+#define RD08_WDT_CANARY_MIN_SEC   5U
+#define RD08_WDT_CANARY_MAX_SEC   30U
+#define RD08_WDT_CANARY_GRACE_SEC 10U
+
+struct rd08_kexec_wdt_canary {
+	uint32_t magic;     /* must be RD08_WDT_CANARY_MAGIC */
+	uint32_t bite_sec;  /* RD08_WDT_CANARY_MIN_SEC .. RD08_WDT_CANARY_MAX_SEC */
+	uint64_t stamp;     /* copied to trace canary_ts: proves the post-reset page is THIS run */
+};
+
 struct rd08_kexec_read_diag {
 	uint64_t phys_addr;
 	uint64_t size;
@@ -144,5 +168,6 @@ struct rd08_kexec_read_diag {
 #define RD08_KEXEC_IOC_STATUS      RD08_IOC(RD08_IOC_READ,  RD08_KEXEC_MAGIC, 0x05, sizeof(struct rd08_kexec_status))
 #define RD08_KEXEC_IOC_EXEC        RD08_IOC(RD08_IOC_NONE,  RD08_KEXEC_MAGIC, 0x06, 0)
 #define RD08_KEXEC_IOC_READ_DIAG   RD08_IOC(RD08_IOC_WRITE, RD08_KEXEC_MAGIC, 0x07, sizeof(struct rd08_kexec_read_diag))
+#define RD08_KEXEC_IOC_WDT_CANARY  RD08_IOC(RD08_IOC_WRITE, RD08_KEXEC_MAGIC, 0x08, sizeof(struct rd08_kexec_wdt_canary))
 
 #endif /* RD08_KEXEC_UAPI_H */

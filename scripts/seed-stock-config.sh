@@ -401,10 +401,14 @@ main() {
 	fi
 
 	echo "=== Seeding isolated 6.18 config under $OWRT_ROOT ==="
-	extract_band_wifi "2g" "wifi0"
-	extract_band_wifi "5g" "wifi1"
-	extract_wan_pppoe
-	extract_root_shadow
+	# Each extractor returns 1 on a WARN (item missing on this stock setup, e.g.
+	# only one band configured). Under `set -e` a bare call would abort the whole
+	# seed and leave NOTHING written; count skips instead and keep going.
+	skipped=""
+	extract_band_wifi "2g" "wifi0" || skipped="$skipped wifi2g"
+	extract_band_wifi "5g" "wifi1" || skipped="$skipped wifi5g"
+	extract_wan_pppoe || skipped="$skipped wan"
+	extract_root_shadow || skipped="$skipped root_shadow"
 	install_overlay_scripts
 
 	# Clear stale import markers only when 6.18 has not generated /etc/config/wireless yet
@@ -413,7 +417,11 @@ main() {
 	fi
 
 	sync
-	echo "=== Seed completed cleanly (secrets stored chmod 600 in $SEED_DIR) ==="
+	if [ -n "$skipped" ]; then
+		echo "=== Seed completed with skipped item(s):${skipped} (see WARN above; 6.18 keeps its defaults for those) ==="
+	else
+		echo "=== Seed completed cleanly (secrets stored chmod 600 in $SEED_DIR) ==="
+	fi
 }
 
 main "$@"

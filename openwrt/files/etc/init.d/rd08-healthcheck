@@ -68,6 +68,23 @@ start() {
 		sleep 5
 		write_diag_snapshot "boot-early"
 
+		# If the isolated persistent volume did not mount, this kexec boot has
+		# failed its core invariant: /etc is ephemeral and the trial latch (on
+		# that volume) cannot be cleared. Roll back to stock now; stock then
+		# sees the still-present kexec_trial and disables auto-boot.
+		if grep -q 'rd08_isolated=1' /proc/cmdline 2>/dev/null && \
+		   ! mountpoint -q /mnt/other_vol 2>/dev/null; then
+			{
+				echo "=== RD08 6.18 Diag (other_vol-not-mounted) ==="
+				uname -a 2>/dev/null || true
+				mount 2>/dev/null || true
+				dmesg 2>/dev/null | tail -n 120 || true
+			} > /tmp/rd08-618-nomount.log 2>/dev/null || true
+			logger -t rd08-healthcheck "/mnt/other_vol not mounted after kexec; rolling back to stock MiWiFi"
+			sync
+			exec reboot
+		fi
+
 		local tries=0
 		while [ "$tries" -lt 60 ]; do
 			if net_and_ssh_ready; then

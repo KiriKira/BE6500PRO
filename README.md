@@ -35,7 +35,7 @@ rd08-kexec-openwrt/
 ├── scripts/
 │   ├── setup-toolchain.sh              # 下载/校验 Bootlin aarch64-musl 独立交叉工具链
 │   ├── seed-stock-config.sh            # 提取原厂 Wi-Fi / PPPoE / root 哈希到隔离 6.18 overlay (0600 仅存路由器本地)
-│   └── kexec-safe-boot.sh              # BusyBox ash 总控脚本 (status/test-abi/test-persist/kmod-dry-run/dry-run/boot-once/auto-boot/dump-log)
+│   └── kexec-safe-boot.sh              # BusyBox ash 总控脚本 (status/test-abi/test-persist/kmod-dry-run/dry-run/wdt-canary/boot-once/auto-boot/dump-log)
 ├── openwrt/
 │   ├── dts/ipq5322-xiaomi-be6500-pro.dts # 1GB RAM + ramoops@7e000000 + GPIO39/37 LED + QCA8386 + ath12k
 │   ├── config/rd08-ebpf.config         # Linux 6.18 BTF/eBPF/CO-RE + firewall4(nftables) + bpftool/tc-bpf (代理程序由 mi-singbox 等独立投放)
@@ -92,6 +92,14 @@ make test
 # 4. 零断网执行全部只读预检 (status / test-abi / dry-run / test-persist / kmod-dry-run)
 ./host/rd08-bringup.py --password <ssh_pw> preflight
 
-# 5. 单次跳转试飞 6.18 并自动轮询验收（若回退 5.4 则自动拉回 4 层排障日志）
-./host/rd08-bringup.py --password <ssh_pw> boot-once
+# 5. 首次 boot-once 之前必做：WDT 咬复位自检（会重启路由器一次）。
+#    验证"原厂关中断挂死 + 无人喂狗"时 KPSS WDT 能复位回原厂，而不是落进高通 download 模式；
+#    不通过（路由器不回来，需要断电重启）就不要 boot-once。详见 docs/REVIEW_FIXES.md §7.3
+./host/rd08-bringup.py --password <ssh_pw> wdt-canary
+
+# 6. 单次跳转试飞 6.18 并自动轮询验收（若回退 5.4 则自动拉回 4 层排障日志）
+#    6.18 的 dropbear 主机密钥与原厂不同，第一次登录 6.18 要加 --accept-new-host-key
+./host/rd08-bringup.py --password <ssh_pw> --accept-new-host-key boot-once
 ```
+
+SSH 主机密钥：第一次连接某个地址时记录其密钥（TOFU，默认存在 `~/.config/rd08-bringup/known_hosts`）。之后该地址出现未记录的密钥会拒绝连接，`boot-once` 返回 3。这时先在串口或控制台上核对指纹（`dropbearkey -y -f /etc/dropbear/dropbear_ed25519_host_key`），确认无误再加 `--accept-new-host-key`，或用 `--host-key SHA256:…` 钉死指纹。详见 docs/REVIEW_FIXES.md §8.2。

@@ -50,7 +50,34 @@ static struct {
 	struct rd08_copy_entry *cur_table;
 	uint32_t cur_table_idx;
 	uint64_t table_head_pa;
+
+	/*
+	 * Pages rejected by alloc_safe_page (wrong PA) are chained here via their
+	 * first 8 bytes and held until RESET, so repeated allocation does not keep
+	 * handing the same bad pages back (previously O(n^2), could hit ENOMEM).
+	 */
+	void *reject_pages;
+
+	/*
+	 * Set when ADD_SEGMENT fails after it already appended copy entries for
+	 * part of a segment. The copy table then describes bytes that no recorded
+	 * segment owns (no overlap check covers them), so EXEC / further
+	 * ADD_SEGMENT / SET_BOOT are refused until RESET throws everything away.
+	 */
+	int poisoned;
 } g_kexec;
+
+/* Optional data symbols resolved once at init (not part of the SET_SYMS ABI). */
+static uint64_t g_sym_kexec_in_progress;  /* bool: makes stock pci_device_shutdown clear PCIe bus-master */
+static uint64_t g_sym_cpu_online_mask;    /* struct cpumask *: sanity-check only CPU0 is online */
+
+/*
+ * Exclusive-open latch. Staging state (g_kexec) has no lock, so a second
+ * opener running mutating ioctls concurrently could corrupt it. __sync_*
+ * are gcc builtins (atomic swap/release, no external kernel symbol), so this
+ * stays within the freestanding ABI.
+ */
+static volatile int g_open_latch;
 
 extern const uint8_t rd08_arm64_trampoline_start[];
 extern const uint8_t rd08_arm64_trampoline_end[];
@@ -63,6 +90,29 @@ static inline void dsb_sy(void)
 static inline void isb_all(void)
 {
 	__asm__ volatile("isb" : : : "memory");
+}
+
+/*
+ * Inline LL/SC atomics. __sync_* builtins would emit GCC out-of-line atomic
+ * helpers (e.g. __aarch64_swp4_sync) that the stock kernel does not export,
+ * so hand-roll ldaxr/stlxr to keep the freestanding symbol set clean.
+ */
+static inline int rd08_atomic_xchg(volatile int *p, int newv)
+{
+	int old, tmp;
+	__asm__ volatile(
+		"1:	ldaxr	%w0, [%2]\n"
+		"	stlxr	%w1, %w3, [%2]\n"
+		"	cbnz	%w1, 1b\n"
+		: "=&r"(old), "=&r"(tmp)
+		: "r"(p), "r"(newv)
+		: "memory");
+	return old;
+}
+
+static inline void rd08_atomic_set_zero(volatile int *p)
+{
+	__asm__ volatile("stlr	wzr, [%0]" : : "r"(p) : "memory");
 }
 
 static void inline_flush_dcache_range(const void *addr, size_t len)
@@ -116,7 +166,6 @@ static int is_safe_dst_range(uint64_t pa, uint64_t size)
  */
 static void *alloc_safe_page(uint64_t avoid_start, uint64_t avoid_end, uint64_t *out_pa)
 {
-	void *rej_head = NULL;
 	void *chosen = NULL;
 	uint64_t pa = 0;
 	int attempts = 0;
@@ -133,21 +182,31 @@ static void *alloc_safe_page(uint64_t avoid_start, uint64_t avoid_end, uint64_t 
 			chosen = pg;
 			break;
 		}
-		/* Chain rejected page on temporary LIFO list via its first 8 bytes */
-		*(void **)pg = rej_head;
-		rej_head = pg;
+		/*
+		 * Hold rejected pages on a PERSISTENT list (chained via their first
+		 * 8 bytes) until kexec_reset_state(). Freeing them here would let the
+		 * buddy/PCP allocator hand the same wrong-PA pages straight back on
+		 * the next call -- O(n^2) and a path to spurious ENOMEM.
+		 */
+		*(void **)pg = g_kexec.reject_pages;
+		g_kexec.reject_pages = pg;
 		attempts++;
-	}
-
-	while (rej_head) {
-		void *next = *(void **)rej_head;
-		free_pages((unsigned long)(uintptr_t)rej_head, 0);
-		rej_head = next;
 	}
 
 	if (chosen && out_pa)
 		*out_pa = pa;
 	return chosen;
+}
+
+static void free_reject_pages(void)
+{
+	void *p = g_kexec.reject_pages;
+	while (p) {
+		void *next = *(void **)p;
+		free_pages((unsigned long)(uintptr_t)p, 0);
+		p = next;
+	}
+	g_kexec.reject_pages = NULL;
 }
 
 static int track_alloc(struct rd08_alloc_node **head, void *va, uint64_t pa)
@@ -179,11 +238,13 @@ static void kexec_reset_state(void)
 {
 	free_alloc_list(&g_kexec.payload_pages);
 	free_alloc_list(&g_kexec.table_pages);
+	free_reject_pages();
 	g_kexec.nr_segments = 0;
 	g_kexec.nr_pages = 0;
 	g_kexec.min_dst_pa = 0;
 	g_kexec.max_dst_pa = 0;
 	g_kexec.boot_set = 0;
+	g_kexec.poisoned = 0;
 	g_kexec.cur_table = NULL;
 	g_kexec.cur_table_idx = 0;
 	g_kexec.table_head_pa = 0;
@@ -233,26 +294,65 @@ static int append_copy_entry(uint64_t src_pa, uint64_t dst_pa, uint64_t len)
 	return 0;
 }
 
+static int stage_segment(const struct rd08_kexec_segment *seg);
+
 static int handle_add_segment(const struct rd08_kexec_segment *seg)
 {
-	uint64_t off;
-	uint64_t seg_end;
+	uint32_t pages_before = g_kexec.nr_pages;
 	uint32_t i;
+	int ret;
 
+	if (g_kexec.poisoned) {
+		printk(KERN_ERR "rd08_kexec: state poisoned by an earlier failed ADD_SEGMENT; RESET first\n");
+		return -EINVAL;
+	}
 	if (g_kexec.nr_segments >= RD08_MAX_SEGMENTS)
+		return -EINVAL;
+	/*
+	 * Require SET_BOOT first so min/max_dst_pa is anchored to the boot window
+	 * before the first segment. Otherwise the first ADD_SEGMENT would seed
+	 * min_dst_pa from its own dst_pa and the allocator could hand out pages
+	 * inside the boot range.
+	 */
+	if (!g_kexec.boot_set || g_kexec.boot.range_end <= g_kexec.boot.range_start)
 		return -EINVAL;
 	if (!is_safe_dst_range(seg->dst_pa, seg->size))
 		return -EINVAL;
 	if (!seg->user_buf)
 		return -EINVAL;
+	/*
+	 * The trampoline copies 8 bytes at a time with the MMU off, where every
+	 * data access is Device memory: a misaligned 64-bit store takes an
+	 * alignment fault there, with no vector table to catch it. Every staged
+	 * source page is page-aligned and each chunk advances dst by PAGE_SIZE,
+	 * so 8-byte alignment of dst_pa is the whole requirement.
+	 */
+	if (seg->dst_pa & 7ULL) {
+		printk(KERN_ERR "rd08_kexec: segment dst_pa 0x%llx is not 8-byte aligned\n",
+		       (unsigned long long)seg->dst_pa);
+		return -EINVAL;
+	}
 
-	seg_end = seg->dst_pa + seg->size;
 	for (i = 0; i < g_kexec.nr_segments; i++) {
 		uint64_t e0 = g_kexec.segments[i].dst_pa;
 		uint64_t e1 = e0 + g_kexec.segments[i].size;
-		if (ranges_overlap(seg->dst_pa, seg_end, e0, e1))
+		if (ranges_overlap(seg->dst_pa, seg->dst_pa + seg->size, e0, e1))
 			return -EINVAL;
 	}
+
+	ret = stage_segment(seg);
+	if (ret != 0 && g_kexec.nr_pages != pages_before) {
+		g_kexec.poisoned = 1;
+		printk(KERN_ERR "rd08_kexec: ADD_SEGMENT failed (%d) after staging %u page(s); state poisoned until RESET\n",
+		       ret, g_kexec.nr_pages - pages_before);
+	}
+	return ret;
+}
+
+static int stage_segment(const struct rd08_kexec_segment *seg)
+{
+	uint64_t off;
+	uint64_t seg_end = seg->dst_pa + seg->size;
 
 	if (g_kexec.boot_set && g_kexec.boot.range_end > g_kexec.boot.range_start) {
 		if (g_kexec.min_dst_pa == 0 || g_kexec.boot.range_start < g_kexec.min_dst_pa)
@@ -289,10 +389,10 @@ static int handle_add_segment(const struct rd08_kexec_segment *seg)
 			free_pages((unsigned long)(uintptr_t)pg, 0);
 			return -ENOMEM;
 		}
+		/* Count before appending: a failed append may still leave a table page */
+		g_kexec.nr_pages++;
 		if (append_copy_entry(pa, seg->dst_pa + off, chunk) != 0)
 			return -ENOMEM;
-
-		g_kexec.nr_pages++;
 		off += chunk;
 	}
 
@@ -311,8 +411,6 @@ static void *map_kpss_watchdog(void)
 		(1ULL << 0) | (1ULL << 1) | (1ULL << 2) | (3ULL << 8) |
 		(1ULL << 10) | (1ULL << 51) | (1ULL << 53) | (1ULL << 54);
 
-	if (!(g_kexec.boot.flags & (RD08_BOOT_FLAG_PING_WDT | RD08_BOOT_FLAG_DRY_RUN)))
-		return NULL;
 	if (!g_kexec.syms.__ioremap)
 		return NULL;
 
@@ -374,6 +472,36 @@ static uint32_t arm_kpss_watchdog_mapped(void *wdt_base, uint32_t en_val, uint32
 	return *reg_en;
 }
 
+/*
+ * The EXEC path re-arms the WDT with the stock bark/bite so a 6.18 hang bites
+ * on the same schedule stock used (0xe2900/0xea600 ~ 28.3/29.3 s). Only trust
+ * those values when they are sane: a tiny bite would reset us during
+ * device_shutdown() or early 6.18 boot (a reboot loop back to stock), a huge
+ * one would leave a hung 6.18 sitting for minutes. Out of range -> bite=0,
+ * which makes arm_kpss_watchdog_mapped() use boot.wdt_timeout_sec instead.
+ */
+#define RD08_WDT_TICKS_PER_SEC 32768U
+#define RD08_WDT_SANE_MIN_SEC  10U
+#define RD08_WDT_SANE_MAX_SEC  32U
+
+static void sanitize_wdt_ticks(uint32_t *bark, uint32_t *bite)
+{
+	uint32_t b = *bite;
+
+	if (b < RD08_WDT_SANE_MIN_SEC * RD08_WDT_TICKS_PER_SEC ||
+	    b > RD08_WDT_SANE_MAX_SEC * RD08_WDT_TICKS_PER_SEC) {
+		printk(KERN_WARNING "rd08_kexec: stock WDT bite=0x%x outside %u..%us; using wdt_timeout_sec=%u\n",
+		       b, RD08_WDT_SANE_MIN_SEC, RD08_WDT_SANE_MAX_SEC, g_kexec.boot.wdt_timeout_sec);
+		*bark = 0U;
+		*bite = 0U;
+		return;
+	}
+	if (*bark == 0U || *bark >= b) {
+		printk(KERN_WARNING "rd08_kexec: stock WDT bark=0x%x not below bite=0x%x; bark=bite-1s\n", *bark, b);
+		*bark = b - RD08_WDT_TICKS_PER_SEC;
+	}
+}
+
 static void trace_update(struct rd08_kexec_trace *tr, uint32_t stage)
 {
 	if (!tr)
@@ -397,17 +525,61 @@ static long handle_exec(void)
 	struct rd08_alloc_node *n;
 	typedef void (*tramp_fn_t)(uint64_t copy_table_pa, uint64_t trace_pa, uint64_t entry_pa, uint64_t dtb_pa);
 
+	if (g_kexec.poisoned) {
+		printk(KERN_ERR "rd08_kexec: refusing EXEC: a partially staged segment is in the copy table; RESET and reload\n");
+		return -EINVAL;
+	}
 	if (g_kexec.nr_segments == 0 || !g_kexec.boot_set || !g_kexec.table_head_pa)
 		return -EINVAL;
 	if (!is_safe_dst_range(g_kexec.boot.entry_pa, PAGE_SIZE) ||
 	    !is_safe_dst_range(g_kexec.boot.dtb_pa, PAGE_SIZE))
 		return -EINVAL;
+	/*
+	 * device_shutdown() quiesces driver DMA (PCIe bus-master, EDMA/PPE,
+	 * Wi-Fi) before the jump. Running without it AND without an explicit
+	 * --skip-dev-shutdown risks a live DMA engine overwriting the staged
+	 * 6.18 image, so refuse rather than silently skip.
+	 */
+	if (!(g_kexec.boot.flags & RD08_BOOT_FLAG_SKIP_DEV_SHUTDOWN) && !g_kexec.syms.device_shutdown) {
+		printk(KERN_ERR "rd08_kexec: device_shutdown unresolved; pass --skip-dev-shutdown to override\n");
+		return -ENODEV;
+	}
 
 	/* Require execution on primary CPU (affinity 0) */
 	mpidr = arm64_read_mpidr_el1();
 	if ((mpidr & 0xffffffULL) != 0ULL) {
 		printk(KERN_ERR "rd08_kexec: must run on CPU0 (MPIDR=0x%llx)\n", (unsigned long long)mpidr);
 		return -EBUSY;
+	}
+
+	/*
+	 * Self-check that every secondary CPU is offline. The loader offlines
+	 * CPU1-7 before EXEC, but do not rely on it alone: a live secondary core
+	 * keeps using the OLD TTBR1 page tables, takes interrupts, and may touch
+	 * a destination page mid-copy. __cpu_online_mask is a struct cpumask;
+	 * for <=64 CPUs the online set is bits[0].
+	 */
+	if (g_sym_cpu_online_mask) {
+		uint64_t online = *(const volatile uint64_t *)(uintptr_t)g_sym_cpu_online_mask;
+		if ((online & ~1ULL) != 0ULL) {
+			printk(KERN_ERR "rd08_kexec: refusing EXEC, secondary CPUs online (mask=0x%llx)\n",
+			       (unsigned long long)online);
+			return -EBUSY;
+		}
+	}
+
+	/*
+	 * The 2 MiB idmap block uses AttrIndx=4, which must be Normal WB in the
+	 * live MAIR_EL1 (stock byte 4 == 0xff). If it were Device, the trampoline
+	 * would execute/copy with Device semantics. Assert before committing.
+	 */
+	{
+		uint64_t mair = arm64_read_mair_el1();
+		uint8_t attr4 = (uint8_t)((mair >> 32) & 0xffULL);
+		if (attr4 != 0xffU) {
+			printk(KERN_ERR "rd08_kexec: unexpected MAIR AttrIndx4=0x%02x (want 0xff Normal-WB)\n", attr4);
+			return -EINVAL;
+		}
 	}
 
 	/* Verify no staged payload or table page overlaps any destination segment */
@@ -498,6 +670,24 @@ static long handle_exec(void)
 			       (unsigned long long)g_kexec.syms.__ioremap);
 		}
 
+		/*
+		 * Data symbols resolve only with CONFIG_KALLSYMS_ALL (and
+		 * kexec_in_progress only with CONFIG_KEXEC_CORE). 0 = that safety
+		 * step is silently skipped on a real EXEC, so make it visible here.
+		 */
+		if (g_sym_kexec_in_progress)
+			printk(KERN_INFO "rd08_kexec: dry-run sym kexec_in_progress=0x%llx (cur=%u) -> PCIe bus-master clear ACTIVE\n",
+			       (unsigned long long)g_sym_kexec_in_progress,
+			       (unsigned int)*(const volatile uint8_t *)(uintptr_t)g_sym_kexec_in_progress);
+		else
+			printk(KERN_WARNING "rd08_kexec: dry-run sym kexec_in_progress NOT resolved -> stock pci shutdown will NOT clear bus-master (quiesce must remove PCIe endpoints)\n");
+		if (g_sym_cpu_online_mask)
+			printk(KERN_INFO "rd08_kexec: dry-run sym __cpu_online_mask=0x%llx (online=0x%llx)\n",
+			       (unsigned long long)g_sym_cpu_online_mask,
+			       (unsigned long long)*(const volatile uint64_t *)(uintptr_t)g_sym_cpu_online_mask);
+		else
+			printk(KERN_WARNING "rd08_kexec: dry-run sym __cpu_online_mask NOT resolved -> in-module secondary-CPU check skipped\n");
+
 		lin_off = (uint64_t)(uintptr_t)tramp_va - tramp_pa;
 		trace_ok = (arm64_va_to_pa_hw((const void *)(uintptr_t)(RD08_TRACE_LOW_PHYS_ADDR + lin_off)) == RD08_TRACE_LOW_PHYS_ADDR);
 		printk(KERN_INFO "rd08_kexec: dry-run flight-recorder linear-map check pa=0x%llx ok=%d\n",
@@ -508,9 +698,15 @@ static long handle_exec(void)
 		return 0;
 	}
 
-	/* Hard hardware-WDT interlock BEFORE touching device_shutdown() or flight recorder */
+	/*
+	 * Hard hardware-WDT interlock BEFORE touching device_shutdown() or the
+	 * flight recorder. This is now MANDATORY for every real EXEC (the only
+	 * rollback guarantee if 6.18 hangs); it is no longer gated on PING_WDT,
+	 * so a caller cannot accidentally boot without the dead-man net. The
+	 * dry-run path returned above, so reaching here means a real jump.
+	 */
 	uint32_t orig_en = 0, orig_sts = 0, orig_bark = 0, orig_bite = 0;
-	if (g_kexec.boot.flags & RD08_BOOT_FLAG_PING_WDT) {
+	{
 		uint32_t en_after;
 
 		wdt_base = map_kpss_watchdog();
@@ -522,6 +718,7 @@ static long handle_exec(void)
 			return -ENODEV;
 		}
 		read_kpss_watchdog_regs(wdt_base, &orig_en, &orig_sts, &orig_bark, &orig_bite);
+		sanitize_wdt_ticks(&orig_bark, &orig_bite);
 		en_after = arm_kpss_watchdog_mapped(wdt_base, orig_en, orig_bark, orig_bite);
 		if (!(en_after & 1U)) {
 			printk(KERN_ERR "rd08_kexec: aborting exec because KPSS WDT failed to arm (EN=0x%x)\n", en_after);
@@ -554,7 +751,18 @@ static long handle_exec(void)
 		trace_update(tr, RD08_STAGE_EXEC_ENTER);
 	}
 
-	if (!(g_kexec.boot.flags & RD08_BOOT_FLAG_SKIP_DEV_SHUTDOWN) && g_kexec.syms.device_shutdown) {
+	if (!(g_kexec.boot.flags & RD08_BOOT_FLAG_SKIP_DEV_SHUTDOWN)) {
+		/*
+		 * Tell stock pci_device_shutdown() this is a kexec: on Linux 5.4 it
+		 * then clears PCIe bus-master (DMA) on each endpoint (QCN9274/9224),
+		 * which it otherwise leaves running across a plain shutdown.
+		 * (device_shutdown presence was asserted at entry.)
+		 * 5.4 declares `extern bool kexec_in_progress;` -- a ONE-byte object.
+		 * Store exactly one byte: a 32-bit store would clobber the three
+		 * neighbouring bytes of whatever the linker placed next to it.
+		 */
+		if (g_sym_kexec_in_progress)
+			*(volatile uint8_t *)(uintptr_t)g_sym_kexec_in_progress = 1;
 		trace_update(tr, RD08_STAGE_DEV_SHUTDOWN);
 		((void (*)(void))(uintptr_t)g_kexec.syms.device_shutdown)();
 	}
@@ -663,10 +871,156 @@ static int handle_read_diag(const struct rd08_kexec_read_diag *req)
 	return 0;
 }
 
+static inline uint64_t rd08_read_cntfrq(void)
+{
+	uint64_t v;
+	__asm__ volatile("mrs %0, cntfrq_el0" : "=r"(v));
+	return v;
+}
+
+static inline uint64_t rd08_read_cntvct(void)
+{
+	uint64_t v;
+	__asm__ volatile("isb\n\tmrs %0, cntvct_el0" : "=r"(v) : : "memory");
+	return v;
+}
+
+/*
+ * WDT bite canary -- see struct rd08_kexec_wdt_canary in the uapi header.
+ * Mirrors the state EXEC leaves the stock kernel in after `msr daifset`
+ * (IRQs masked, single CPU, nobody petting, WDT armed with BARK = BITE - 1 s)
+ * without touching device_shutdown() or any staged payload. Success = the
+ * board resets and never returns here.
+ */
+static long handle_wdt_canary(const struct rd08_kexec_wdt_canary *req)
+{
+	struct rd08_kexec_trace *tr = NULL;
+	struct rd08_kexec_trace saved;
+	uint32_t orig_en = 0, orig_sts = 0, orig_bark = 0, orig_bite = 0;
+	uint32_t bite_ticks, bark_ticks, en_after;
+	uint64_t cntfrq, deadline, daif, probe_pa, lin_off;
+	void *wdt_base, *probe;
+
+	if (!req || req->magic != RD08_WDT_CANARY_MAGIC ||
+	    req->bite_sec < RD08_WDT_CANARY_MIN_SEC || req->bite_sec > RD08_WDT_CANARY_MAX_SEC)
+		return -EINVAL;
+
+	/* A secondary CPU keeps scheduling procd, which keeps petting: no bite. */
+	if (g_sym_cpu_online_mask) {
+		uint64_t online = *(const volatile uint64_t *)(uintptr_t)g_sym_cpu_online_mask;
+		if ((online & ~1ULL) != 0ULL) {
+			printk(KERN_ERR "rd08_kexec: WDT canary refused, secondary CPUs online (mask=0x%llx)\n",
+			       (unsigned long long)online);
+			return -EBUSY;
+		}
+	}
+
+	cntfrq = rd08_read_cntfrq();
+	if (cntfrq == 0ULL)
+		return -EIO;
+
+	wdt_base = map_kpss_watchdog();
+	if (!wdt_base) {
+		printk(KERN_ERR "rd08_kexec: WDT canary: KPSS WDT ioremap failed\n");
+		return -ENODEV;
+	}
+	read_kpss_watchdog_regs(wdt_base, &orig_en, &orig_sts, &orig_bark, &orig_bite);
+
+	/* Linear-map offset from a probe page (as handle_read_diag does). */
+	probe = (void *)(uintptr_t)__get_free_pages(GFP_KERNEL, 0);
+	if (probe) {
+		probe_pa = arm64_va_to_pa_hw(probe);
+		free_pages((unsigned long)(uintptr_t)probe, 0);
+		if (probe_pa != 0ULL) {
+			lin_off = (uint64_t)(uintptr_t)probe - probe_pa;
+			tr = (struct rd08_kexec_trace *)(uintptr_t)(RD08_TRACE_LOW_PHYS_ADDR + lin_off);
+			if (arm64_va_to_pa_hw(tr) != RD08_TRACE_LOW_PHYS_ADDR)
+				tr = NULL;
+		}
+	}
+	if (tr) {
+		/*
+		 * 0x57f00000 is ordinary stock RAM: borrow the bytes and put them
+		 * back if the bite never comes, so a failed canary leaves no damage.
+		 */
+		memcpy(&saved, tr, sizeof(saved));
+		memset(tr, 0, sizeof(*tr));
+		tr->magic = RD08_TRACE_MAGIC;
+		tr->stage = RD08_STAGE_WDT_CANARY;
+		tr->current_el = (uint32_t)((arm64_read_sysreg_currentel() >> 2) & 3ULL);
+		tr->sctlr_el1 = arm64_read_sctlr_el1();
+		tr->tcr_el1 = arm64_read_tcr_el1();
+		tr->canary_ts = req->stamp;
+		dsb_sy();
+		inline_flush_dcache_range(tr, sizeof(*tr));
+		dsb_sy();
+	} else {
+		printk(KERN_WARNING "rd08_kexec: WDT canary: trace page 0x%llx not linear-mapped; testing reset path only\n",
+		       (unsigned long long)RD08_TRACE_LOW_PHYS_ADDR);
+	}
+
+	bite_ticks = req->bite_sec * 32768U;
+	bark_ticks = (req->bite_sec - 1U) * 32768U;
+	printk(KERN_EMERG "rd08_kexec: WDT CANARY: masking IRQs, arming KPSS WDT bite=%us (was EN=0x%x BARK=0x%x BITE=0x%x); expect reset to STOCK\n",
+	       req->bite_sec, orig_en, orig_bark, orig_bite);
+
+	__asm__ volatile("mrs %0, daif" : "=r"(daif));
+	__asm__ volatile("msr daifset, #0xf" : : : "memory");
+	en_after = arm_kpss_watchdog_mapped(wdt_base, orig_en, bark_ticks, bite_ticks);
+
+	if (en_after & 1U) {
+		deadline = rd08_read_cntvct() +
+			   cntfrq * (uint64_t)(req->bite_sec + RD08_WDT_CANARY_GRACE_SEC);
+		while ((int64_t)(rd08_read_cntvct() - deadline) < 0)
+			__asm__ volatile("yield" : : : "memory");
+	}
+
+	/* Still alive: the bite never came. Undo everything and report it. */
+	{
+		volatile uint32_t *reg_rst  = (volatile uint32_t *)((uint8_t *)wdt_base + RD08_WDT_REG_RST);
+		volatile uint32_t *reg_en   = (volatile uint32_t *)((uint8_t *)wdt_base + RD08_WDT_REG_EN);
+		volatile uint32_t *reg_bark = (volatile uint32_t *)((uint8_t *)wdt_base + RD08_WDT_REG_BARK);
+		volatile uint32_t *reg_bite = (volatile uint32_t *)((uint8_t *)wdt_base + RD08_WDT_REG_BITE);
+
+		*reg_en = 0U;
+		dsb_sy();
+		*reg_rst = 1U;
+		*reg_bark = orig_bark;
+		*reg_bite = orig_bite;
+		dsb_sy();
+		*reg_en = orig_en;
+		dsb_sy();
+		*reg_rst = 1U;
+		dsb_sy();
+	}
+	if (tr) {
+		memcpy(tr, &saved, sizeof(saved));
+		dsb_sy();
+		inline_flush_dcache_range(tr, sizeof(*tr));
+		dsb_sy();
+	}
+	__asm__ volatile("msr daif, %0" : : "r"(daif) : "memory");
+	unmap_kpss_watchdog(wdt_base);
+
+	if (!(en_after & 1U)) {
+		printk(KERN_ERR "rd08_kexec: WDT canary: WDT failed to arm (EN=0x%x); registers restored\n", en_after);
+		return -EIO;
+	}
+	printk(KERN_ERR "rd08_kexec: WDT CANARY FAILED: no bite within %us -- the HW WDT rollback net is NOT effective\n",
+	       req->bite_sec + RD08_WDT_CANARY_GRACE_SEC);
+	return -ETIMEDOUT;
+}
+
 static int kexec_dev_open(void *inode, void *file)
 {
 	(void)inode;
 	(void)file;
+	/*
+	 * Exclusive open. g_kexec staging state is unlocked; a second opener
+	 * issuing mutating ioctls concurrently could corrupt it.
+	 */
+	if (rd08_atomic_xchg(&g_open_latch, 1) != 0)
+		return -EBUSY;
 	return 0;
 }
 
@@ -674,6 +1028,7 @@ static int kexec_dev_release(void *inode, void *file)
 {
 	(void)inode;
 	(void)file;
+	rd08_atomic_set_zero(&g_open_latch);
 	return 0;
 }
 
@@ -690,7 +1045,19 @@ static long kexec_dev_ioctl(void *file, unsigned int cmd, unsigned long arg)
 		struct rd08_kexec_syms syms;
 		if (mi54_copy_from_user(&syms, (const void *)(uintptr_t)arg, sizeof(syms)) != 0)
 			return -EFAULT;
-		g_kexec.syms = syms;
+		/*
+		 * Only override a symbol the caller actually resolved. A zero means
+		 * "not found in userspace kallsyms" and must NOT clobber the value
+		 * the module auto-resolved at init -- otherwise a partial lookup
+		 * could silently disable device_shutdown()/WDT mapping.
+		 */
+		if (syms.device_shutdown)   g_kexec.syms.device_shutdown = syms.device_shutdown;
+		if (syms.syscore_shutdown)  g_kexec.syms.syscore_shutdown = syms.syscore_shutdown;
+		if (syms.gic_cpu_if_down)   g_kexec.syms.gic_cpu_if_down = syms.gic_cpu_if_down;
+		if (syms.flush_dcache_area) g_kexec.syms.flush_dcache_area = syms.flush_dcache_area;
+		if (syms.smp_send_stop)     g_kexec.syms.smp_send_stop = syms.smp_send_stop;
+		if (syms.__ioremap)         g_kexec.syms.__ioremap = syms.__ioremap;
+		if (syms.iounmap)           g_kexec.syms.iounmap = syms.iounmap;
 		g_kexec.syms_set = 1;
 		return 0;
 	}
@@ -709,6 +1076,15 @@ static long kexec_dev_ioctl(void *file, unsigned int cmd, unsigned long arg)
 		if (!is_safe_dst_range(boot.entry_pa, PAGE_SIZE) ||
 		    !is_safe_dst_range(boot.dtb_pa, PAGE_SIZE))
 			return -EINVAL;
+		/*
+		 * Staged source pages were allocated outside the boot window that was
+		 * current at the time. A new window could cover them, and the
+		 * trampoline would then overwrite source pages before reading them.
+		 */
+		if (g_kexec.nr_pages || g_kexec.poisoned) {
+			printk(KERN_ERR "rd08_kexec: SET_BOOT after segments were staged; RESET first\n");
+			return -EBUSY;
+		}
 		g_kexec.boot = boot;
 		g_kexec.boot_set = 1;
 		return 0;
@@ -720,7 +1096,8 @@ static long kexec_dev_ioctl(void *file, unsigned int cmd, unsigned long arg)
 		st.nr_segments = g_kexec.nr_segments;
 		st.nr_pages = g_kexec.nr_pages;
 		st.current_el = (uint32_t)((arm64_read_sysreg_currentel() >> 2) & 3ULL);
-		st.wdt_armed = (g_kexec.boot.flags & RD08_BOOT_FLAG_PING_WDT) ? 1U : 0U;
+		/* A real EXEC always arms the HW WDT now; report readiness rather than the (legacy) flag. */
+		st.wdt_armed = (g_kexec.boot_set && g_kexec.syms.__ioremap) ? 1U : 0U;
 		if (mi54_copy_to_user((void *)(uintptr_t)arg, &st, sizeof(st)) != 0)
 			return -EFAULT;
 		return 0;
@@ -728,6 +1105,13 @@ static long kexec_dev_ioctl(void *file, unsigned int cmd, unsigned long arg)
 
 	case RD08_KEXEC_IOC_EXEC:
 		return handle_exec();
+
+	case RD08_KEXEC_IOC_WDT_CANARY: {
+		struct rd08_kexec_wdt_canary req;
+		if (mi54_copy_from_user(&req, (const void *)(uintptr_t)arg, sizeof(req)) != 0)
+			return -EFAULT;
+		return handle_wdt_canary(&req);
+	}
 
 	case RD08_KEXEC_IOC_READ_DIAG: {
 		struct rd08_kexec_read_diag req;
@@ -770,6 +1154,13 @@ static int rd08_kexec_init(void)
 	g_kexec.syms.smp_send_stop = kallsyms_lookup_name("smp_send_stop");
 	g_kexec.syms.__ioremap = kallsyms_lookup_name("__ioremap");
 	g_kexec.syms.iounmap = kallsyms_lookup_name("iounmap");
+
+	/* Optional data symbols (not part of the SET_SYMS ABI); best-effort. */
+	g_sym_kexec_in_progress = kallsyms_lookup_name("kexec_in_progress");
+	g_sym_cpu_online_mask = kallsyms_lookup_name("__cpu_online_mask");
+	printk(KERN_INFO "rd08_kexec: data syms kexec_in_progress=0x%llx __cpu_online_mask=0x%llx (0 = needs CONFIG_KALLSYMS_ALL; step skipped)\n",
+	       (unsigned long long)g_sym_kexec_in_progress,
+	       (unsigned long long)g_sym_cpu_online_mask);
 
 	ret = misc_register(&kexec_miscdev);
 	if (ret != 0) {

@@ -71,13 +71,70 @@ fi
 
 echo "==> Adding ipq-wifi-xiaomi_be6500-pro board data..."
 IPQ_WIFI_DIR="$WRT_DIR/package/firmware/ipq-wifi"
-if [ -f "$IPQ_WIFI_DIR/src/board-xiaomi_be6500.ipq5332" ]; then
-	cp -f "$IPQ_WIFI_DIR/src/board-xiaomi_be6500.ipq5332" \
-		"$IPQ_WIFI_DIR/src/board-xiaomi_be6500-pro.ipq5332"
-fi
-if [ -f "$IPQ_WIFI_DIR/src/board-xiaomi_be6500.qcn9274" ]; then
-	cp -f "$IPQ_WIFI_DIR/src/board-xiaomi_be6500.qcn9274" \
-		"$IPQ_WIFI_DIR/src/board-xiaomi_be6500-pro.qcn9274"
+BD2="$SCRIPT_DIR/ath12k-board2.py"
+# RD08 Pro board data. Authoritative source = stock BDFs confirmed by reverse
+# engineering (docs/WIFI_BRINGUP_EVIDENCE.md / REVIEW_FIXES.md §1): internal
+# IPQ5332 board-id 0x12 (bdwlan.b12) and QCN9224 board-id 0x02
+# (qcn9224/bdwlan.b0002); stock cnss reports chip_id 0x0.
+#
+# The stock files are RAW bdwlan BDFs. ipq-wifi installs each src file as the
+# radio's ath12k board-2.bin, and ath12k rejects a raw BDF there ("invalid
+# board magic"). So wrap each one into a real board-2.bin container keyed by
+# the exact name ath12k builds ("bus=<ahb|pci>,qmi-chip-id=<c>,qmi-board-id=<b>";
+# the variant-less name is also the driver's fallback lookup). As a second net,
+# install the raw BDF as board.bin, which ath12k loads (board API 1) when no
+# board-2.bin entry matches.
+#
+# Without the drop-in blobs, fall back to the gl-be6500 board data: same SoC
+# (ipq5322) and same internal board-id 18, but its QCN9224 is board-id 21
+# (RD08 is 2). NOTE: do NOT source from xiaomi_be6500 -- that is ipq5312.
+WIFI_CHIP_ID="${RD08_WIFI_CHIP_ID:-0}"
+if [ -d "$IPQ_WIFI_DIR/src" ]; then
+	for radio in ipq5332 qcn9274; do
+		case "$radio" in
+			ipq5332) bus=ahb; board_id=18; fw_dir="ath12k/IPQ5332/hw1.0" ;;
+			qcn9274) bus=pci; board_id=2;  fw_dir="ath12k/QCN9274/hw2.0" ;;
+		esac
+		bd_name="bus=$bus,qmi-chip-id=$WIFI_CHIP_ID,qmi-board-id=$board_id"
+		dst="$IPQ_WIFI_DIR/src/board-xiaomi_be6500-pro.$radio"
+		drop="$PORT_DIR/wifi-board/board-xiaomi_be6500-pro.$radio"
+		gl="$IPQ_WIFI_DIR/src/board-glinet_gl-be6500.$radio"
+		if [ -f "$drop" ]; then
+			if python3 "$BD2" is-board2 "$drop"; then
+				cp -f "$drop" "$dst"
+			else
+				python3 "$BD2" build -o "$dst" --bdf "$drop" --name "$bd_name"
+				mkdir -p "$WRT_DIR/files/lib/firmware/$fw_dir"
+				cp -f "$drop" "$WRT_DIR/files/lib/firmware/$fw_dir/board.bin"
+			fi
+			if ! python3 "$BD2" lookup "$dst" "$bd_name" >/dev/null; then
+				echo "ERROR: [$radio] $dst has no board-2.bin entry '$bd_name'" >&2
+				exit 1
+			fi
+			echo "    [$radio] RD08 stock BDF -> board-2.bin entry '$bd_name' (+ raw board.bin fallback)"
+			# Cross-check the name format against the gl-be6500 container that
+			# already works on this SoC/tree; a different chip-id shows up here.
+			if [ -f "$gl" ] && python3 "$BD2" is-board2 "$gl"; then
+				gl_names="$(python3 "$BD2" list "$gl")"
+				sed 's/^/        gl-be6500 entry: /' <<<"$gl_names"
+				if ! grep -q "^bus=$bus,qmi-chip-id=$WIFI_CHIP_ID," <<<"$gl_names"; then
+					echo "    [$radio] WARNING: gl-be6500 board-2.bin has no 'bus=$bus,qmi-chip-id=$WIFI_CHIP_ID,' entry;" >&2
+					echo "             check the chip-id (override with RD08_WIFI_CHIP_ID). board.bin still covers it." >&2
+				fi
+			fi
+		elif [ -f "$gl" ]; then
+			cp -f "$gl" "$dst"
+			if [ "$radio" = qcn9274 ]; then
+				echo "    [$radio] WARNING: no RD08 BDF; fell back to gl-be6500 (board-id 21)." >&2
+				echo "             RD08 QCN9224 is board-id 2 -- drop stock bdwlan.b0002 into wifi-board/." >&2
+			else
+				echo "    [$radio] no RD08 BDF; using gl-be6500 (same internal board-id 18)"
+			fi
+		else
+			echo "    [$radio] WARNING: no board data (neither wifi-board/ nor gl-be6500 present);" >&2
+			echo "             ipq-wifi-xiaomi_be6500-pro will be incomplete for this radio." >&2
+		fi
+	done
 fi
 if [ -f "$IPQ_WIFI_DIR/Makefile" ] && ! grep -q 'xiaomi_be6500-pro' "$IPQ_WIFI_DIR/Makefile"; then
 	python3 - "$IPQ_WIFI_DIR/Makefile" << 'PY'

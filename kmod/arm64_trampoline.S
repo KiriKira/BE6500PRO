@@ -68,8 +68,25 @@ rd08_arm64_trampoline_start:
 
 .Lcopy_entry:
 	add	x25, x25, x11		/* track cumulative bytes copied */
-	mov	x12, x10		/* save dst_pa start for cache clean/inval */
+	mov	x12, x10		/* save dst_pa start for post-copy inval */
 	add	x13, x10, x11		/* dst_pa end */
+
+	/*
+	 * PRE-COPY invalidate of [dst_pa, dst_pa+len): drop any stale (possibly
+	 * dirty) cache lines left by Stage-1 over this physical range BEFORE we
+	 * write the new kernel. With caches disabled our stores go straight to
+	 * DRAM; without this, a stale dirty line evicted (or cleaned by the
+	 * post-copy maintenance) would overwrite the freshly copied bytes.
+	 * `dc ivac` only; even if a hypervisor upgrades IVAC->CIVAC, the clean
+	 * happens here (before the copy), so the copy still wins.
+	 */
+	bic	x16, x10, x24		/* x16 = dst start, aligned down to line */
+.Linv_pre_line:
+	dc	ivac, x16
+	add	x16, x16, x23
+	cmp	x16, x13
+	b.lo	.Linv_pre_line
+	dsb	sy
 
 	/* 8-byte copy loop */
 .Lcopy_qword:
@@ -89,10 +106,16 @@ rd08_arm64_trampoline_start:
 	b.ne	.Lcopy_byte
 
 .Lflush_dst:
-	/* Ensure no stale L1/L2 lines remain for dst_pa once new kernel enables caches */
+	/*
+	 * POST-COPY invalidate of the same range so no line (e.g. speculatively
+	 * fetched) shadows DRAM once the new kernel enables caches. INVALIDATE
+	 * ONLY (dc ivac, never civac): we must never clean/write-back over the
+	 * freshly copied kernel. After the pre-copy invalidate and a caches-off
+	 * (non-cacheable) copy there are no dirty lines to lose here.
+	 */
 	bic	x12, x12, x24
 .Lflush_line:
-	dc	civac, x12
+	dc	ivac, x12
 	add	x12, x12, x23
 	cmp	x12, x13
 	b.lo	.Lflush_line

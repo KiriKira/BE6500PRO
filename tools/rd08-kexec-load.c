@@ -12,6 +12,7 @@
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 
 #define ARM64_IMAGE_MAGIC 0x644d5241U /* "ARM\x64" LE */
@@ -166,6 +167,106 @@ static int validate_pa_range(const char *label, uint64_t pa, uint64_t size,
 	return 0;
 }
 
+/*
+ * Stock (Linux 5.4) firmware/TZ-owned no-map regions that the stage-2 (6.18)
+ * DTB MUST also keep out of the page allocator. The TEE survives kexec and may
+ * still protect or DMA into these; if 6.18 treats any as plain RAM, access
+ * faults or silent corruption follow. Derived from the stock FDT reserved-memory
+ * (see docs/UBOOT_REVERSE_ENGINEERING.md). [start, start+size).
+ */
+struct req_reserved {
+	const char *name;
+	uint64_t start;
+	uint64_t size;
+};
+
+static const struct req_reserved g_required_reserved[] = {
+	{ "tzapp",          0x49b00000ULL, 0x00600000ULL },
+	{ "bootloader",     0x4a100000ULL, 0x00400000ULL },
+	{ "sbl",            0x4a500000ULL, 0x00100000ULL },
+	{ "tz",             0x4a600000ULL, 0x00200000ULL },
+	{ "smem",           0x4a800000ULL, 0x00100000ULL },
+	{ "q6/wcss",        0x4a900000ULL, 0x02a00000ULL }, /* stock WCNSS..caldb; 6.18 q6_region covers */
+	{ "mlo_global",     0x4db00000ULL, 0x01100000ULL },
+	{ "qcn9224_pcie0",  0x4ec00000ULL, 0x05200000ULL },
+	{ "qcn9224_pcie1",  0x51e00000ULL, 0x03200000ULL },
+	{ "rsvd_vendor",    0x56200000ULL, 0x00100000ULL },
+	{ "flight_recorder",0x57f00000ULL, 0x00001000ULL },
+	{ "ramoops",        0x7e000000ULL, 0x00100000ULL },
+	{ "dma_pool1",      0x7f700000ULL, 0x00900000ULL },
+};
+
+/*
+ * Verify every required stock no-map range is covered by the reserved regions
+ * declared in the stage-2 DTB. Regions that overlap or touch are merged first:
+ * the kernel reserves each node independently, so several nodes that tile a
+ * stock carveout (e.g. a SoC dtsi splitting q6 into q6_region + q6_etr) protect
+ * it just as well as one node does. Returns the number of UNPROTECTED ranges
+ * (0 = ok), or -1 if the DTB could not be parsed.
+ */
+static int verify_stage2_reserved(const uint8_t *dtb, size_t len)
+{
+	static uint64_t rs[256], rsz[256], ms[256], me[256];
+	size_t nr = 0, nm = 0, i, j;
+	size_t n_req = sizeof(g_required_reserved) / sizeof(g_required_reserved[0]);
+	int unprotected = 0;
+
+	if (fdt_collect_reserved(dtb, len, rs, rsz, 256, &nr) != 0) {
+		fprintf(stderr, "ERROR: could not parse reserved-memory from stage-2 DTB\n");
+		return -1;
+	}
+
+	/* Insertion sort by start address (nr <= 256). */
+	for (i = 1; i < nr; i++) {
+		uint64_t a = rs[i], b = rsz[i];
+		for (j = i; j > 0 && rs[j - 1] > a; j--) {
+			rs[j] = rs[j - 1];
+			rsz[j] = rsz[j - 1];
+		}
+		rs[j] = a;
+		rsz[j] = b;
+	}
+	/* Merge overlapping or adjacent regions into disjoint spans. */
+	for (i = 0; i < nr; i++) {
+		uint64_t s0 = rs[i];
+		uint64_t e0 = rs[i] + rsz[i];
+		if (e0 < s0)
+			e0 = UINT64_MAX;
+		if (nm > 0 && s0 <= me[nm - 1]) {
+			if (e0 > me[nm - 1])
+				me[nm - 1] = e0;
+		} else {
+			ms[nm] = s0;
+			me[nm] = e0;
+			nm++;
+		}
+	}
+
+	for (i = 0; i < n_req; i++) {
+		uint64_t qs = g_required_reserved[i].start;
+		uint64_t qe = qs + g_required_reserved[i].size;
+		int covered = 0;
+		for (j = 0; j < nm; j++) {
+			if (ms[j] <= qs && me[j] >= qe) {
+				covered = 1;
+				break;
+			}
+		}
+		if (!covered) {
+			fprintf(stderr,
+			        "ERROR: stage-2 DTB does NOT reserve stock no-map region '%s' [0x%llx..0x%llx)\n",
+			        g_required_reserved[i].name,
+			        (unsigned long long)qs, (unsigned long long)qe);
+			unprotected++;
+		}
+	}
+
+	if (unprotected == 0)
+		printf("  reserved: all %zu stock firmware/TZ regions protected in stage-2 DTB (%zu DTB entries, %zu merged spans)\n",
+		       n_req, nr, nm);
+	return unprotected;
+}
+
 static uint64_t lookup_kallsyms(const char *path, const char *sym_name)
 {
 	FILE *fp = fopen(path, "r");
@@ -239,6 +340,80 @@ static int ensure_single_cpu0(void)
 	return pin_cpu0_only();
 }
 
+static void reonline_secondary_cpus(void)
+{
+	int cpu;
+
+	for (cpu = 1; cpu < 8; cpu++) {
+		char p[128];
+		int fd;
+		snprintf(p, sizeof(p), "/sys/devices/system/cpu/cpu%d/online", cpu);
+		fd = open(p, O_WRONLY);
+		if (fd >= 0) {
+			ssize_t w = write(fd, "1", 1);
+			(void)w;
+			close(fd);
+		}
+	}
+}
+
+/*
+ * WDT bite canary: prove that a KPSS WDT bite with the stock kernel wedged
+ * (IRQs masked, one CPU, nobody petting) resets the board back into STOCK and
+ * not into Qualcomm download/crashdump mode. On success this never returns.
+ */
+static int run_wdt_canary(int sec)
+{
+	struct rd08_kexec_wdt_canary req;
+	int fd, rc, err;
+
+	if (sec < (int)RD08_WDT_CANARY_MIN_SEC || sec > (int)RD08_WDT_CANARY_MAX_SEC) {
+		fprintf(stderr, "ERROR: --wdt-canary must be %u..%u seconds\n",
+		        RD08_WDT_CANARY_MIN_SEC, RD08_WDT_CANARY_MAX_SEC);
+		return 2;
+	}
+	fd = open("/dev/rd08_kexec", O_RDWR);
+	if (fd < 0) {
+		perror("open(/dev/rd08_kexec)");
+		return 1;
+	}
+
+	memset(&req, 0, sizeof(req));
+	req.magic = RD08_WDT_CANARY_MAGIC;
+	req.bite_sec = (uint32_t)sec;
+	req.stamp = (uint64_t)time(NULL);
+
+	printf("WDT-CANARY: stamp=%llu bite=%ds: offlining CPU1-7; the module then masks IRQs and stops petting.\n",
+	       (unsigned long long)req.stamp, sec);
+	printf("WDT-CANARY: EXPECTED: reset within ~%ds, then STOCK boots by itself. If the board does not\n"
+	       "            come back, it is stuck in download/crashdump mode -> power-cycle it and do NOT boot-once.\n", sec);
+	fflush(stdout);
+	sync();
+
+	if (ensure_single_cpu0() != 0) {
+		reonline_secondary_cpus();
+		close(fd);
+		return 1;
+	}
+	rc = ioctl(fd, RD08_KEXEC_IOC_WDT_CANARY, &req);
+	err = errno;
+	reonline_secondary_cpus();
+	close(fd);
+
+	if (rc == 0) {
+		fprintf(stderr, "WDT-CANARY ERROR: ioctl returned success without a reset\n");
+		return 1;
+	}
+	if (err == ETIMEDOUT) {
+		fprintf(stderr, "WDT-CANARY FAILED: no WDT bite within %us -- the HW WDT rollback net is NOT effective.\n"
+		        "                   Do NOT run boot-once until this is understood.\n",
+		        (unsigned)sec + RD08_WDT_CANARY_GRACE_SEC);
+		return 4;
+	}
+	fprintf(stderr, "WDT-CANARY ERROR: ioctl failed: %s\n", strerror(err));
+	return 1;
+}
+
 static int arm_watchdog_fd(int wdt_sec)
 {
 	int fd;
@@ -280,22 +455,27 @@ static void usage(const char *argv0)
 		"  --iomem <path>           Override /proc/iomem (for testing)\n"
 		"  --kallsyms <path>        Override /proc/kallsyms (for testing)\n"
 		"  --dry-run                Validate memory layout, FDT & syms only\n"
+		"  --check-reserved         Verify stage-2 DTB keeps all stock firmware/TZ no-map regions, then exit\n"
 		"  --kmod-dry-run           Exercise /dev/rd08_kexec staging & idmap without jumping\n"
-		"  --exec                   Load into /dev/rd08_kexec and boot\n",
+		"  --exec                   Load into /dev/rd08_kexec and boot\n"
+		"  --wdt-canary <sec>       DIAGNOSTIC: wedge stock with IRQs masked and let the HW WDT bite\n"
+		"                           (proves a bite returns to stock, not download mode; resets the board)\n",
 		argv0, (unsigned long long)RD08_DEFAULT_ENTRY_PA);
 }
 
 int main(int argc, char **argv)
 {
 	const char *kernel_path = NULL, *dtb_path = NULL, *initrd_path = NULL;
-	const char *cmdline = "console=ttyMSM0,115200n8 earlycon loglevel=7";
+	const char *cmdline = "console=ttyMSM0,115200n8 earlycon loglevel=7 "
+	                      "panic=5 oops=panic pstore.compress=none watchdog.open_timeout=120";
 	const char *iomem_path = "/proc/iomem";
 	const char *kallsyms_path = "/proc/kallsyms";
 	uint64_t entry_base_pa = RD08_DEFAULT_ENTRY_PA;
 	uint64_t dtb_pa = 0, initrd_pa = 0;
 	int wdt_sec = 30;
-	int do_dry_run = 0, do_kmod_dry_run = 0, do_exec = 0;
+	int do_dry_run = 0, do_kmod_dry_run = 0, do_exec = 0, do_check_reserved = 0;
 	int skip_dev_shut = 0, skip_syscore = 0;
+	int wdt_canary_sec = 0;
 	int i;
 
 	uint8_t *kern_buf = NULL, *dtb_buf = NULL, *initrd_buf = NULL, *patched_dtb = NULL;
@@ -321,15 +501,26 @@ int main(int argc, char **argv)
 		else if (strcmp(argv[i], "--skip-dev-shutdown") == 0) skip_dev_shut = 1;
 		else if (strcmp(argv[i], "--skip-syscore") == 0) skip_syscore = 1;
 		else if (strcmp(argv[i], "--dry-run") == 0) do_dry_run = 1;
+		else if (strcmp(argv[i], "--check-reserved") == 0) do_check_reserved = 1;
 		else if (strcmp(argv[i], "--kmod-dry-run") == 0) do_kmod_dry_run = 1;
 		else if (strcmp(argv[i], "--exec") == 0) do_exec = 1;
+		else if (strcmp(argv[i], "--wdt-canary") == 0 && i + 1 < argc) wdt_canary_sec = atoi(argv[++i]);
 		else {
 			usage(argv[0]);
 			return 2;
 		}
 	}
 
-	if (!kernel_path || !dtb_path || (!do_dry_run && !do_kmod_dry_run && !do_exec)) {
+	if (wdt_canary_sec != 0) {
+		if (do_dry_run || do_kmod_dry_run || do_exec || do_check_reserved) {
+			fprintf(stderr, "ERROR: --wdt-canary cannot be combined with other modes\n");
+			return 2;
+		}
+		return run_wdt_canary(wdt_canary_sec);
+	}
+
+	if (!kernel_path || !dtb_path ||
+	    (!do_dry_run && !do_kmod_dry_run && !do_exec && !do_check_reserved)) {
 		usage(argv[0]);
 		return 2;
 	}
@@ -388,6 +579,11 @@ int main(int argc, char **argv)
 		initrd_pa = ALIGN_UP(dtb_pa + tmp_len, 0x10000ULL);
 		free(tmp_dtb);
 	}
+	/* The module refuses a misaligned segment (8-byte copies run with the MMU off) */
+	if (initrd_buf && (initrd_pa & 7ULL) != 0ULL) {
+		fprintf(stderr, "ERROR: initrd address 0x%llx must be 8-byte aligned\n", (unsigned long long)initrd_pa);
+		return 1;
+	}
 
 	if (fdt_patch_chosen(dtb_buf, dtb_len, cmdline,
 	                     initrd_buf ? initrd_pa : 0ULL,
@@ -426,6 +622,28 @@ int main(int argc, char **argv)
 	    initrd_pa < kernel_load_pa + kernel_mem_sz && initrd_pa + initrd_len > kernel_load_pa) {
 		fprintf(stderr, "ERROR: initrd overlaps kernel+BSS\n");
 		return 1;
+	}
+
+	/*
+	 * Stage-2 reserved-memory safety: every stock firmware/TZ no-map region
+	 * must still be reserved in the DTB we are about to boot. Enforced for a
+	 * real --exec and for the standalone --check-reserved preflight. (Left out
+	 * of --dry-run so the memory-layout unit tests keep using a minimal DTB.)
+	 */
+	if (do_check_reserved || do_exec) {
+		int unprot = verify_stage2_reserved(patched_dtb, patched_dtb_len);
+		if (unprot != 0) {
+			fprintf(stderr,
+			        "ERROR: refusing to boot: %d stock firmware/TZ region(s) unprotected in stage-2 DTB\n",
+			        unprot);
+			free(kern_buf); free(dtb_buf); free(initrd_buf); free(patched_dtb);
+			return 1;
+		}
+		if (do_check_reserved && !do_exec && !do_kmod_dry_run) {
+			printf("CHECK-RESERVED PASSED.\n");
+			free(kern_buf); free(dtb_buf); free(initrd_buf); free(patched_dtb);
+			return 0;
+		}
 	}
 
 	memset(&syms, 0, sizeof(syms));
