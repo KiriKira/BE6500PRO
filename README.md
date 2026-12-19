@@ -98,5 +98,8 @@ make test
 ./host/rd08-bringup.py --password <ssh_pw> wdt-canary
 
 # 6. 单次跳转试飞 6.18 并自动轮询验收（若回退 5.4 则自动拉回 4 层排障日志）
-./host/rd08-bringup.py --password <ssh_pw> boot-once
+#    6.18 的 dropbear 主机密钥与原厂不同，第一次登录 6.18 要加 --accept-new-host-key
+./host/rd08-bringup.py --password <ssh_pw> --accept-new-host-key boot-once
 ```
+
+SSH 主机密钥：第一次连接某个地址时记录其密钥（TOFU，默认存在 `~/.config/rd08-bringup/known_hosts`）。之后该地址出现未记录的密钥会拒绝连接，`boot-once` 返回 3。这时先在串口或控制台上核对指纹（`dropbearkey -y -f /etc/dropbear/dropbear_ed25519_host_key`），确认无误再加 `--accept-new-host-key`，或用 `--host-key SHA256:…` 钉死指纹。详见 docs/REVIEW_FIXES.md §8.2。

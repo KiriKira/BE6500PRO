@@ -579,6 +579,11 @@ int main(int argc, char **argv)
 		initrd_pa = ALIGN_UP(dtb_pa + tmp_len, 0x10000ULL);
 		free(tmp_dtb);
 	}
+	/* The module refuses a misaligned segment (8-byte copies run with the MMU off) */
+	if (initrd_buf && (initrd_pa & 7ULL) != 0ULL) {
+		fprintf(stderr, "ERROR: initrd address 0x%llx must be 8-byte aligned\n", (unsigned long long)initrd_pa);
+		return 1;
+	}
 
 	if (fdt_patch_chosen(dtb_buf, dtb_len, cmdline,
 	                     initrd_buf ? initrd_pa : 0ULL,

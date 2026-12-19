@@ -11,6 +11,7 @@ and Linux 6.18 verification.
 from __future__ import annotations
 
 import argparse
+import base64
 import hashlib
 import hmac
 import os
@@ -146,15 +147,164 @@ def resolve_bundle_source(src: pathlib.Path, work_tmp: pathlib.Path) -> pathlib.
     return src
 
 
+class HostKeyError(RuntimeError):
+    """The SSH server's host key is unknown, changed, or its signature is invalid."""
+
+    def __init__(self, msg: str, fingerprint: str = "") -> None:
+        super().__init__(msg)
+        self.fingerprint = fingerprint
+
+
+def ssh_fingerprint(key_blob: bytes) -> str:
+    """OpenSSH-style SHA256 fingerprint of a public host key blob (K_S)."""
+    return "SHA256:" + base64.b64encode(hashlib.sha256(key_blob).digest()).decode("ascii").rstrip("=")
+
+
+def _ssh_read_str(buf: bytes, pos: int) -> Tuple[bytes, int]:
+    if pos + 4 > len(buf):
+        raise ValueError("truncated SSH string")
+    n = struct.unpack(">I", buf[pos : pos + 4])[0]
+    pos += 4
+    if pos + n > len(buf):
+        raise ValueError("truncated SSH string")
+    return buf[pos : pos + n], pos + n
+
+
+def parse_kexinit_namelists(payload: bytes) -> List[List[str]]:
+    """The 10 name-lists of an SSH_MSG_KEXINIT payload (after msg byte + 16-byte cookie)."""
+    pos = 17
+    lists: List[List[str]] = []
+    for _ in range(10):
+        raw, pos = _ssh_read_str(payload, pos)
+        lists.append(raw.decode("ascii", "replace").split(",") if raw else [])
+    return lists
+
+
+def ssh_negotiate(client: List[str], server: List[str], what: str) -> str:
+    for alg in client:
+        if alg in server:
+            return alg
+    raise RuntimeError(f"SSH: no common {what} algorithm (server offers: {','.join(server) or 'none'})")
+
+
+def verify_host_signature(ks: bytes, sig_blob: bytes, h: bytes, hostkey_alg: str) -> str:
+    """Verify the server's signature over the exchange hash H with its host key K_S.
+
+    Without this a man-in-the-middle can complete the key exchange and harvest the
+    root password. Returns the host key type ("ssh-ed25519" / "ssh-rsa").
+    """
+    from cryptography.exceptions import InvalidSignature
+    from cryptography.hazmat.primitives import hashes
+    from cryptography.hazmat.primitives.asymmetric import ed25519, padding, rsa
+
+    ktype_b, kpos = _ssh_read_str(ks, 0)
+    salg_b, spos = _ssh_read_str(sig_blob, 0)
+    sig, _ = _ssh_read_str(sig_blob, spos)
+    ktype = ktype_b.decode("ascii", "replace")
+    salg = salg_b.decode("ascii", "replace")
+    if salg != hostkey_alg:
+        raise HostKeyError(f"SSH server signed with {salg} but {hostkey_alg} was negotiated")
+    try:
+        if ktype == "ssh-ed25519" and salg == "ssh-ed25519":
+            pk, _ = _ssh_read_str(ks, kpos)
+            ed25519.Ed25519PublicKey.from_public_bytes(pk).verify(sig, h)
+        elif ktype == "ssh-rsa" and salg in ("rsa-sha2-256", "ssh-rsa"):
+            e, kpos = _ssh_read_str(ks, kpos)
+            n, _ = _ssh_read_str(ks, kpos)
+            pub = rsa.RSAPublicNumbers(int.from_bytes(e, "big"), int.from_bytes(n, "big")).public_key()
+            if pub.key_size < 1024:
+                raise HostKeyError(f"SSH RSA host key too small ({pub.key_size} bits)")
+            klen = (pub.key_size + 7) // 8
+            if len(sig) < klen:  # like OpenSSH: tolerate a signature with leading zeros stripped
+                sig = b"\x00" * (klen - len(sig)) + sig
+            digest = hashes.SHA256() if salg == "rsa-sha2-256" else hashes.SHA1()
+            pub.verify(sig, h, padding.PKCS1v15(), digest)
+        else:
+            raise HostKeyError(f"unsupported SSH host key {ktype} / signature {salg}")
+    except InvalidSignature:
+        raise HostKeyError("SSH host key signature over the key exchange is INVALID (possible man-in-the-middle)")
+    return ktype
+
+
+def default_known_hosts() -> pathlib.Path:
+    env = os.environ.get("RD08_KNOWN_HOSTS")
+    if env:
+        return pathlib.Path(env)
+    return pathlib.Path.home() / ".config" / "rd08-bringup" / "known_hosts"
+
+
+class HostKeyStore:
+    """Host key store for the pure-Python client.
+
+    Several keys per address are expected here: stock MiWiFi and the kexec'd
+    OpenWrt 6.18 answer on the same IP with different dropbear keys. First
+    contact with an address is trust-on-first-use; after that an unknown key is
+    refused unless --accept-new-host-key is given. --host-key pins override the
+    file entirely.
+    """
+
+    def __init__(self, path: Optional[pathlib.Path], pins: Optional[List[str]] = None, accept_new: bool = False) -> None:
+        self.path = path
+        self.pins = [p.strip() for p in (pins or []) if p.strip()]
+        self.accept_new = accept_new
+
+    def _load(self) -> Dict[str, List[str]]:
+        known: Dict[str, List[str]] = {}
+        if self.path is None or not self.path.is_file():
+            return known
+        for line in self.path.read_text(encoding="utf-8").splitlines():
+            parts = line.split()
+            if len(parts) >= 2 and not parts[0].startswith("#"):
+                known.setdefault(parts[0], []).append(parts[1])
+        return known
+
+    def _add(self, hostport: str, fp: str, ktype: str) -> None:
+        if self.path is None:
+            return
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        with self.path.open("a", encoding="utf-8") as f:
+            f.write(f"{hostport} {fp} {ktype}\n")
+
+    def check(self, host: str, port: int, fp: str, ktype: str) -> None:
+        hostport = f"{host}:{port}"
+        if self.pins:
+            if fp in self.pins:
+                return
+            raise HostKeyError(
+                f"SSH host key {ktype} {fp} for {hostport} is not one of the --host-key pins", fp)
+        known = self._load().get(hostport, [])
+        if fp in known:
+            return
+        if not known or self.accept_new:
+            self._add(hostport, fp, ktype)
+            what = "first contact (trust on first use)" if not known else "NEW key accepted (--accept-new-host-key)"
+            print(f"==> SSH {what}: {hostport} {ktype} {fp} -> {self.path}", file=sys.stderr)
+            return
+        raise HostKeyError(
+            f"UNKNOWN SSH host key for {hostport}: {ktype} {fp} (known: {', '.join(known)}).\n"
+            "    Refusing to send the password. If this is the first SSH login to a freshly booted\n"
+            "    OpenWrt 6.18 (it has its own dropbear key), compare the fingerprint on the router\n"
+            "    console (dropbearkey -y -f /etc/dropbear/dropbear_ed25519_host_key) and re-run\n"
+            "    with --accept-new-host-key. Otherwise treat it as a man-in-the-middle.",
+            fp,
+        )
+
+
 class PureSSHv2Client:
     """Minimal RFC 4253/4252/4254 SSHv2 client with channel window flow control."""
 
-    def __init__(self, host: str, port: int, user: str, password: str, timeout: float = 15.0) -> None:
+    CLIENT_KEX = ["curve25519-sha256", "curve25519-sha256@libssh.org"]
+    CLIENT_HOSTKEY = ["ssh-ed25519", "rsa-sha2-256", "ssh-rsa"]
+
+    def __init__(self, host: str, port: int, user: str, password: str, timeout: float = 15.0,
+                 host_keys: Optional[HostKeyStore] = None) -> None:
         self.host = host
         self.port = port
         self.user = user
         self.password = password
         self.timeout = timeout
+        self.host_keys = host_keys if host_keys is not None else HostKeyStore(default_known_hosts())
+        self.host_fingerprint = ""
         self.sock: Optional[socket.socket] = None
         self.in_seq = 0
         self.out_seq = 0
@@ -244,8 +394,8 @@ class PureSSHv2Client:
         cki = (
             b"\x14"
             + os.urandom(16)
-            + self._pack_str(b"curve25519-sha256@libssh.org,curve25519-sha256")
-            + self._pack_str(b"ssh-ed25519,rsa-sha2-256,ssh-rsa")
+            + self._pack_str(",".join(self.CLIENT_KEX).encode())
+            + self._pack_str(",".join(self.CLIENT_HOSTKEY).encode())
             + self._pack_str(b"aes128-ctr")
             + self._pack_str(b"aes128-ctr")
             + self._pack_str(b"hmac-sha2-256")
@@ -261,6 +411,13 @@ class PureSSHv2Client:
         ski = self._recv_pkt()
         while ski[0] != 20:
             ski = self._recv_pkt()
+        srv = parse_kexinit_namelists(ski)
+        ssh_negotiate(self.CLIENT_KEX, srv[0], "key exchange")
+        hostkey_alg = ssh_negotiate(self.CLIENT_HOSTKEY, srv[1], "host key")
+        ssh_negotiate(["aes128-ctr"], srv[2], "cipher")
+        ssh_negotiate(["aes128-ctr"], srv[3], "cipher")
+        ssh_negotiate(["hmac-sha2-256"], srv[4], "MAC")
+        ssh_negotiate(["hmac-sha2-256"], srv[5], "MAC")
 
         priv = x25519.X25519PrivateKey.generate()
         pub = priv.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)
@@ -269,14 +426,9 @@ class PureSSHv2Client:
         while rep[0] != 31:
             rep = self._recv_pkt()
 
-        pos = 1
-        ksl = struct.unpack(">I", rep[pos : pos + 4])[0]
-        pos += 4
-        ks = rep[pos : pos + ksl]
-        pos += ksl
-        qsl = struct.unpack(">I", rep[pos : pos + 4])[0]
-        pos += 4
-        qs = rep[pos : pos + qsl]
+        ks, pos = _ssh_read_str(rep, 1)
+        qs, pos = _ssh_read_str(rep, pos)
+        sig_blob, pos = _ssh_read_str(rep, pos)
 
         shared = priv.exchange(x25519.X25519PublicKey.from_public_bytes(qs))
         k_mp = shared.lstrip(b"\x00")
@@ -293,6 +445,12 @@ class PureSSHv2Client:
             + self._pack_str(qs)
             + k_mp
         ).digest()
+
+        # Authenticate the server BEFORE anything secret is sent: the host key must
+        # have signed this exchange hash, and must be a key we know for this address.
+        ktype = verify_host_signature(ks, sig_blob, h, hostkey_alg)
+        self.host_fingerprint = ssh_fingerprint(ks)
+        self.host_keys.check(self.host, self.port, self.host_fingerprint, ktype)
 
         self._send_pkt(b"\x15")
         while self._recv_pkt()[0] != 21:
@@ -440,11 +598,28 @@ class PureSSHv2Client:
                 self._send_pkt(b"\x61" + struct.pack(">I", peer_chan))
                 break
 
+        # No exit-status (killed by a signal / connection torn down): never report success.
         return (
-            0 if exit_code is None else exit_code,
+            255 if exit_code is None else exit_code,
             stdout_buf.decode("utf-8", "replace"),
             stderr_buf.decode("utf-8", "replace"),
         )
+
+
+def host_key_store(args: argparse.Namespace) -> HostKeyStore:
+    path = pathlib.Path(args.known_hosts) if getattr(args, "known_hosts", None) else default_known_hosts()
+    return HostKeyStore(path, getattr(args, "host_key", None) or [], bool(getattr(args, "accept_new_host_key", False)))
+
+
+def system_ssh_hostkey_opts(args: argparse.Namespace) -> List[str]:
+    store = host_key_store(args)
+    if store.accept_new:
+        print("WARNING: --use-system-ssh with --accept-new-host-key: the host key is NOT verified", file=sys.stderr)
+        return ["-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null"]
+    kh = pathlib.Path(str(store.path) + ".openssh")
+    kh.parent.mkdir(parents=True, exist_ok=True)
+    # accept-new: trust on first use, refuse a CHANGED key (OpenSSH >= 7.6).
+    return ["-o", "StrictHostKeyChecking=accept-new", "-o", f"UserKnownHostsFile={kh}"]
 
 
 def run_remote(args: argparse.Namespace, cmd: str, stdin_bytes: Optional[bytes] = None, timeout: float = 120.0) -> Tuple[int, str, str]:
@@ -454,8 +629,7 @@ def run_remote(args: argparse.Namespace, cmd: str, stdin_bytes: Optional[bytes] 
             "ssh",
             "-p",
             str(args.port),
-            "-o",
-            "StrictHostKeyChecking=no",
+            *system_ssh_hostkey_opts(args),
             "-o",
             "HostKeyAlgorithms=+ssh-rsa",
             "-o",
@@ -469,7 +643,8 @@ def run_remote(args: argparse.Namespace, cmd: str, stdin_bytes: Optional[bytes] 
     if not pw:
         raise SystemExit("ERROR: pass --password <pw> or set RD08_SSH_PASSWORD (or use --use-system-ssh)")
 
-    with PureSSHv2Client(args.host, args.port, args.user, pw, timeout=min(timeout, 20.0)) as cli:
+    with PureSSHv2Client(args.host, args.port, args.user, pw, timeout=min(timeout, 20.0),
+                         host_keys=host_key_store(args)) as cli:
         return cli.exec_cmd(cmd, stdin_bytes=stdin_bytes, timeout=timeout)
 
 
@@ -480,36 +655,32 @@ def cmd_fetch(args: argparse.Namespace) -> int:
 
     run_id = args.run_id
     if not run_id:
-        res = subprocess.run(
-            [
-                gh_bin,
-                "run",
-                "list",
-                "-R",
-                args.repo,
-                "--status",
-                "success",
-                "--limit",
-                "1",
-                "--json",
-                "databaseId",
-                "-q",
-                ".[0].databaseId",
-            ],
-            env=gh_env,
-            capture_output=True,
-            text=True,
-            check=True,
-        )
-        run_id = res.stdout.strip()
+        # Only the bundle workflow, only the requested branch: "latest successful
+        # run of anything" could hand back a docs-only run or another branch.
+        list_cmd = [gh_bin, "run", "list", "-R", args.repo, "--workflow", args.workflow,
+                    "--status", "success", "--limit", "1",
+                    "--json", "databaseId,headBranch,headSha",
+                    "-q", '.[0] | "\\(.databaseId) \\(.headBranch) \\(.headSha)"']
+        if args.branch:
+            list_cmd += ["--branch", args.branch]
+        res = subprocess.run(list_cmd, env=gh_env, capture_output=True, text=True, check=True)
+        fields = res.stdout.split()
+        if len(fields) >= 3 and fields[0] != "null":
+            run_id = fields[0]
+            print(f"==> Latest successful {args.workflow} run on {fields[1]}: #{run_id} ({fields[2][:12]})")
     if not run_id:
-        raise SystemExit(f"ERROR: no successful workflow runs found on {args.repo}")
+        raise SystemExit(
+            f"ERROR: no successful {args.workflow} run found on {args.repo}"
+            + (f" branch {args.branch}" if args.branch else ""))
 
     print(f"==> Downloading {DEFAULT_ARTIFACT} from {args.repo} run #{run_id}...")
-    for item in out_dir.iterdir():
-        if item.is_dir():
+    # Remove only what this command itself produces; never wipe whatever else
+    # lives in --out (it may well be an existing directory of the user's).
+    for name in ("openwrt-boot", "rd08-openwrt-6.18-bundle.tar.gz"):
+        item = out_dir / name
+        if item.is_dir() and not item.is_symlink():
             shutil.rmtree(item)
-        else:
+        elif item.exists() or item.is_symlink():
             item.unlink()
 
     subprocess.run(
@@ -659,10 +830,17 @@ def cmd_boot_once(args: argparse.Namespace) -> int:
         flags.append("--no-rmmod")
     flag_str = " ".join(flags)
 
+    # boot_id changes on every boot. `uname -r` alone cannot tell "stock has not
+    # jumped yet" from "stock came back after a rollback": both answer 5.4.
+    before = remote_boot_id(args)
+    if not before:
+        raise SystemExit("ERROR: cannot read boot_id from the router (is it up and on stock?)")
+    print(f"==> boot_id before kexec: {before}")
+
     print(f"==> Triggering detached kexec boot-once (flags='{flag_str or 'none'}')...")
     launch_cmd = (
-        f"(sleep 1; sh {REMOTE_BOOT_DIR}/kexec-safe-boot.sh boot-once {flag_str}) "
-        ">/tmp/rd08-boot-once.log 2>&1 </dev/null &"
+        f"(sleep 1; sh {REMOTE_BOOT_DIR}/kexec-safe-boot.sh boot-once {flag_str}; "
+        "echo \"RD08_BOOT_ONCE_EXIT=$?\") >/tmp/rd08-boot-once.log 2>&1 </dev/null &"
     )
     rc, _, err = run_remote(args, launch_cmd, timeout=20.0)
     if rc != 0:
@@ -674,23 +852,37 @@ def cmd_boot_once(args: argparse.Namespace) -> int:
     deadline = time.monotonic() + float(args.timeout)
     while time.monotonic() < deadline:
         try:
+            bid = remote_boot_id(args)
+        except HostKeyError as e:
+            print("==> A DIFFERENT SSH host key answered: most likely Linux 6.18 is up with its own dropbear key.")
+            print(str(e))
+            print("==> After checking the fingerprint, run: verify-618 --accept-new-host-key "
+                  "(global option, before the subcommand).")
+            return 3
+        if bid and bid == before:
+            # Still the stock boot that launched us: either quiescing, or the script
+            # stopped before the jump (then it has written its exit code).
+            rc, out, _ = run_remote(args, "grep RD08_BOOT_ONCE_EXIT /tmp/rd08-boot-once.log 2>/dev/null; "
+                                          "tail -n 25 /tmp/rd08-boot-once.log 2>/dev/null", timeout=8.0)
+            if "RD08_BOOT_ONCE_EXIT=" in out:
+                print("==> boot-once stopped BEFORE the jump (stock never left):")
+                print(out.rstrip())
+                return 1
+        elif bid:
             rc, out, _ = run_remote(args, "uname -r", timeout=8.0)
-            if rc == 0:
-                rel = out.strip()
-                print(f"==> Router SSH responded: kernel={rel}")
-                if rel.startswith("6."):
-                    print("==> SUCCESS: Linux 6.18 OpenWrt is UP! Running verify-618...")
-                    cmd_verify_618(args)
-                    return 0
-                if rel.startswith("5.4"):
-                    print("==> ROLLBACK DETECTED: Router returned to stock 5.4; collecting post-mortem logs...")
-                    ts = time.strftime("%Y%m%d-%H%M%S")
-                    save_path = pathlib.Path("build") / f"postmortem-{ts}.log"
-                    save_args = argparse.Namespace(**vars(args), save=str(save_path))
-                    cmd_dump_log(save_args)
-                    return 1
-        except Exception:
-            pass
+            rel = out.strip() if rc == 0 else ""
+            print(f"==> Router is on a new boot ({bid}): kernel={rel or '?'}")
+            if rel.startswith("6."):
+                print("==> SUCCESS: Linux 6.18 OpenWrt is UP! Running verify-618...")
+                cmd_verify_618(args)
+                return 0
+            if rel.startswith("5.4"):
+                print("==> ROLLBACK DETECTED: Router returned to stock 5.4; collecting post-mortem logs...")
+                ts = time.strftime("%Y%m%d-%H%M%S")
+                save_path = pathlib.Path("build") / f"postmortem-{ts}.log"
+                save_args = argparse.Namespace(**vars(args), save=str(save_path))
+                cmd_dump_log(save_args)
+                return 1
         time.sleep(4)
 
     raise SystemExit(f"ERROR: Timed out after {args.timeout}s waiting for router {args.host} SSH.")
@@ -700,6 +892,8 @@ def remote_boot_id(args: argparse.Namespace) -> Optional[str]:
     """Kernel boot_id: changes on every boot, unlike `uname -r` (same on a stock reboot)."""
     try:
         rc, out, _ = run_remote(args, "cat /proc/sys/kernel/random/boot_id", timeout=8.0)
+    except HostKeyError:
+        raise
     except Exception:
         return None
     bid = out.strip()
@@ -763,12 +957,21 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--user", default=DEFAULT_USER)
     p.add_argument("--password", default=None, help="SSH password (or set RD08_SSH_PASSWORD)")
     p.add_argument("--use-system-ssh", action="store_true", help="Use system `ssh` binary instead of pure-Python SSHv2")
+    p.add_argument("--known-hosts", default=None,
+                   help="host key store (default $RD08_KNOWN_HOSTS or ~/.config/rd08-bringup/known_hosts)")
+    p.add_argument("--host-key", action="append", default=[], metavar="SHA256:...",
+                   help="pin an expected SSH host key fingerprint (repeatable; overrides the store)")
+    p.add_argument("--accept-new-host-key", action="store_true",
+                   help="accept and remember an unknown host key for a known address (e.g. first login to 6.18)")
 
     sub = p.add_subparsers(dest="command", required=True)
 
     sp_fetch = sub.add_parser("fetch", help="Download rd08-openwrt-6.18-bundle artifact from GitHub Actions")
     sp_fetch.add_argument("--repo", default=DEFAULT_REPO)
     sp_fetch.add_argument("--run-id", default=None)
+    sp_fetch.add_argument("--workflow", default="build-rd08-6.18.yml",
+                          help="workflow file whose latest successful run to fetch")
+    sp_fetch.add_argument("--branch", default="main", help="branch of that run ('' = any branch)")
     sp_fetch.add_argument("--out", default="build/bundle")
 
     sp_stage = sub.add_parser("stage", help="Safely upload bundle to /data/other/openwrt-boot on stock 5.4")

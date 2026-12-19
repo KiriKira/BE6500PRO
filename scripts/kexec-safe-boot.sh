@@ -18,6 +18,7 @@ GRACE_SEC="${GRACE_SEC:-20}"
 # worker. This independent process forces a reboot-to-stock regardless.
 DEADMAN_SEC="${DEADMAN_SEC:-45}"
 DEADMAN_PID=""
+DEADMAN_T0=""
 GPIO_DEBUG_FILE="${GPIO_DEBUG_FILE:-/sys/kernel/debug/gpio}"
 
 KERNEL_GZ="$BOOT_DIR/Image.gz"
@@ -36,8 +37,14 @@ QUIESCED=0
 SKIP_RMMOD=0
 EXTRA_LOAD_ARGS=""
 
+uptime_s() {
+	cut -d' ' -f1 /proc/uptime 2>/dev/null || echo 0
+}
+
 log() {
-	local msg="[rd08-kexec] $*"
+	# Uptime stamps make the quiesce/EXEC timing (vs the dead-man budget)
+	# measurable from last_boot.log after a rollback.
+	local msg="[rd08-kexec +$(uptime_s)s] $*"
 	echo "$msg"
 	if [ -d "$STATE_DIR" ]; then
 		echo "$msg" >> "$LAST_BOOT_LOG" 2>/dev/null || true
@@ -117,7 +124,18 @@ start_deadman() {
 		( sleep "$DEADMAN_SEC"; echo b > /proc/sysrq-trigger 2>/dev/null; reboot -f ) </dev/null >/dev/null 2>&1 &
 	fi
 	DEADMAN_PID="$!"
+	DEADMAN_T0="$(uptime_s)"
 	log "Armed userspace dead-man (${DEADMAN_SEC}s, pid=$DEADMAN_PID) -> reboot to stock if script wedges."
+}
+
+deadman_report() {
+	local what="$1" used
+	[ -n "$DEADMAN_T0" ] || return 0
+	used="$(awk -v a="$DEADMAN_T0" -v b="$(uptime_s)" 'BEGIN { printf "%d", b - a }')"
+	log "$what: ${used}s of the ${DEADMAN_SEC}s dead-man budget used"
+	if [ "$((DEADMAN_SEC - used))" -lt 15 ] 2>/dev/null; then
+		log "WARNING: <15s left before the dead-man forces a reboot to stock; if this path is healthy, raise DEADMAN_SEC"
+	fi
 }
 
 cmd_status() {
@@ -367,6 +385,19 @@ cmd_wdt_canary_result() {
 	return 0
 }
 
+rmmod_list() {
+	local mod
+	for mod in "$@"; do
+		if lsmod 2>/dev/null | grep -q "^$mod "; then
+			if rmmod "$mod" 2>/dev/null; then
+				log "rmmod $mod: ok"
+			else
+				log "rmmod $mod: FAILED (still resident)"
+			fi
+		fi
+	done
+}
+
 quiesce_stock_services() {
 	log "Quiescing stock proxy, wifi, and NSS/PPE modules..."
 	[ -x /etc/init.d/mi-singbox ] && /etc/init.d/mi-singbox stop 2>/dev/null || true
@@ -384,21 +415,18 @@ quiesce_stock_services() {
 		ip link set "$iface" down 2>/dev/null || true
 	done
 
-	# Cleanly shut down the WCSS/Q6 remoteproc so the TEE puts it back to an
-	# OFFLINE state. 6.18's ath12k then PAS-loads it from a known state instead
-	# of fighting a Q6 the stock kernel left running (the main Wi-Fi bring-up
-	# risk across kexec). Log state transitions for post-mortem.
-	for rp in /sys/class/remoteproc/remoteproc*; do
-		[ -e "$rp/state" ] || continue
-		rp_name="$(cat "$rp/name" 2>/dev/null || echo '?')"
-		rp_state="$(cat "$rp/state" 2>/dev/null || echo '?')"
-		log "remoteproc $(basename "$rp") name=$rp_name state=$rp_state -> stop"
-		echo stop > "$rp/state" 2>/dev/null || true
-	done
+	# Order matters. Unload the Wi-Fi host drivers FIRST: their own remove path
+	# shuts the firmware down cleanly. Stopping Q6 underneath a still-bound
+	# driver looks like a firmware crash to it (SSR / ramdump / panic).
+	if [ "$SKIP_RMMOD" = "1" ]; then
+		log "Skipping NSS/Wi-Fi rmmod (--no-rmmod active)."
+	else
+		rmmod_list ecm_wifi_plugin ecm emesh_sp qca_nss_sfe \
+			wifi_3_0 qca_ol qca_spectral umac qdf ath_pktlog ipq_cnss2
+	fi
 
-	# Quiesce the QCN9224 PCIe radios: unbind their driver and remove the
-	# endpoints so no card keeps DMAing into soon-to-be-reused RAM. 6.18
-	# re-enumerates and PERST-resets them on its own.
+	# Quiesce the QCN9224 PCIe radios: remove the endpoints so no card keeps
+	# DMAing into soon-to-be-reused RAM. 6.18 re-enumerates and PERST-resets them.
 	log "PCIe endpoints before teardown: $(lspci 2>/dev/null | tr '\n' ';' || echo 'n/a')"
 	for dev in /sys/bus/pci/devices/*; do
 		[ -e "$dev/remove" ] || continue
@@ -408,32 +436,38 @@ quiesce_stock_services() {
 			0x0280*) log "removing PCIe wifi endpoint $(basename "$dev")"; echo 1 > "$dev/remove" 2>/dev/null || true ;;
 		esac
 	done
+
+	# Then stop whatever remoteproc is still running so the TEE puts it back
+	# OFFLINE and 6.18's ath12k PAS-loads from a known state: user PDs first,
+	# then the PCIe radio, the root Q6 PD LAST (a user PD must not outlive it).
+	# Stock names (docs/REVIEW_FIXES.md): 4ab000.remoteproc_pd1 (user PD),
+	# QCN9224_PCI1 (pci), d100000.remoteproc (root Q6).
+	for pass in userpd pci root; do
+		for rp in /sys/class/remoteproc/remoteproc*; do
+			[ -e "$rp/state" ] || continue
+			rp_name="$(cat "$rp/name" 2>/dev/null || echo '?')"
+			case "$rp_name" in
+				*_pd[0-9]*|*pd[0-9]) rp_class=userpd ;;
+				*PCI*|*pci*|*QCN*|*qcn*) rp_class=pci ;;
+				*) rp_class=root ;;
+			esac
+			[ "$rp_class" = "$pass" ] || continue
+			rp_state="$(cat "$rp/state" 2>/dev/null || echo '?')"
+			[ "$rp_state" = "offline" ] && continue
+			log "remoteproc $(basename "$rp") name=$rp_name class=$rp_class state=$rp_state -> stop"
+			echo stop > "$rp/state" 2>/dev/null || true
+		done
+	done
 	sleep 1
 
-	if [ "$SKIP_RMMOD" = "1" ]; then
-		log "Skipping NSS/Wi-Fi rmmod (--no-rmmod active)."
-		log "lsmod after quiesce: $(lsmod 2>/dev/null | awk 'NR>1{print $1}' | tr '\n' ' ')"
-		return 0
+	if [ "$SKIP_RMMOD" != "1" ]; then
+		# NSS/PPE data plane last (nothing above depends on it any more)
+		rmmod_list qca_nss_ppe_bridge_mgr qca_nss_ppe_pppoe_mgr qca_nss_ppe_tun \
+			qca_nss_ppe_tunipip6 qca_nss_ppe_vlan qca_nss_ppe_vp \
+			qca_nss_ppe_gretap qca_nss_ppe_lag qca_nss_ppe_mapt \
+			qca_nss_ppe_vxlanmgr qca_nss_ppe_rule qca_nss_ppe_ds \
+			qca_nss_ppe qca_nss_dp qca_ssdk
 	fi
-
-	# Best-effort reverse-dependency module unload so DMA/Q6 engines stop cleanly
-	for mod in \
-		ecm_wifi_plugin ecm emesh_sp qca_nss_sfe \
-		wifi_3_0 qca_ol qca_spectral umac qdf ath_pktlog ipq_cnss2 \
-		qca_nss_ppe_bridge_mgr qca_nss_ppe_pppoe_mgr qca_nss_ppe_tun \
-		qca_nss_ppe_tunipip6 qca_nss_ppe_vlan qca_nss_ppe_vp \
-		qca_nss_ppe_gretap qca_nss_ppe_lag qca_nss_ppe_mapt \
-		qca_nss_ppe_vxlanmgr qca_nss_ppe_rule qca_nss_ppe_ds \
-		qca_nss_ppe qca_nss_dp qca_ssdk
-	do
-		if lsmod 2>/dev/null | grep -q "^$mod "; then
-			if rmmod "$mod" 2>/dev/null; then
-				log "rmmod $mod: ok"
-			else
-				log "rmmod $mod: FAILED (still resident)"
-			fi
-		fi
-	done
 	log "lsmod after quiesce: $(lsmod 2>/dev/null | awk 'NR>1{print $1}' | tr '\n' ' ')"
 }
 
@@ -496,6 +530,7 @@ cmd_boot_once() {
 	start_deadman
 	led_orange_fast_blink
 	quiesce_stock_services
+	deadman_report "quiesce done"
 	arm_procd_watchdog
 
 	# Flush the shared UBIFS before the jump so a warm WDT reset leaves minimal
@@ -505,6 +540,7 @@ cmd_boot_once() {
 	# post-sync warm reset is safe to re-mount under stock.
 	sync
 
+	deadman_report "about to EXEC"
 	log "Executing kexec (watchdog rollback=${WDT_SEC}s, deadman=${DEADMAN_SEC}s, opts='${EXTRA_LOAD_ARGS:-none}')..."
 	sync
 	if [ -f "$INITRD_FILE" ]; then

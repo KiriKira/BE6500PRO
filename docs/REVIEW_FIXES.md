@@ -157,3 +157,31 @@ kexec 不走 reboot notifier。如果 WDT 咬复位时高通 download（crashdum
 - `verify_stage2_reserved()` 先合并相互重叠或首尾相接的保留区，再判断覆盖。原来要求单个节点完整覆盖，dtsi 把 q6 拆成相邻的几个节点时会误报。
 - `fdt_collect_reserved()` 与内核一样忽略 `status` 不是 `okay`/`ok` 的子节点（原厂 FDT 里就有 disabled 的保留节点），只认深度为 2 的 `/reserved-memory`。
 - CI 新增门禁 `tests/check_stage2_dtb.py`：对**实际构建出的** DTB 跑 `--check-reserved`。tzapp…q6 这几段由 immortalwrt 树的 SoC dtsi 提供，只有这样才能验证。不通过就不产出 bundle；如果失败，在本仓库 DTS 里按失败信息补显式节点。
+
+## 8. 第二轮 review 的 Medium 修复
+
+### 8.1 `seed-stock-config.sh` 遇缺项整体中止
+原脚本 `set -e`，每个提取函数在缺项时 `return 1`：只开一个频段、WAN 不是 PPPoE、root 没设口令，任何一项都会让脚本在第一处缺项直接退出，后面的项和 overlay 脚本都不装。现在每项失败只记为跳过，最后打印 `Seed completed with skipped item(s): …`，退出码仍为 0。
+测试 `tests/test_seed_config.py`：用桩 `uci` 跑完整配置和"只有 5G + DHCP WAN + root 锁定"两种情况；在原脚本上会失败。
+
+### 8.2 宿主机工具不校验 SSH 主机密钥
+纯 Python SSH 客户端原来不验证服务器签名，也不记录主机密钥，同网段任何人都能冒充路由器拿到口令。
+- 现在按服务器 KEXINIT 协商 kex / 主机密钥 / 加密算法，验证交换哈希上的主机签名（`ssh-ed25519`、`rsa-sha2-256`、`ssh-rsa`），签名错误或算法不一致直接断开，**在发送口令之前**完成。
+- 主机密钥按 TOFU 记录在 `~/.config/rd08-bringup/known_hosts`（或 `$RD08_KNOWN_HOSTS` / `--known-hosts`）。同一 IP 允许记录多把密钥：原厂和 6.18 的 dropbear 密钥不同。地址已知但出现新密钥时拒绝连接，并提示先在串口/控制台核对指纹。
+- `--accept-new-host-key`：接受并记下新密钥，用于**第一次登录 6.18**。`--host-key SHA256:…`（可重复）钉死指纹，优先于记录文件。
+- `--use-system-ssh` 时使用 `StrictHostKeyChecking=accept-new` 和单独的 `<store>.openssh` 文件。
+
+### 8.3 `fetch` 与 `boot-once` 判定
+- `fetch` 原来取的是仓库里任意分支、任意工作流最近一次成功的运行，并且会清空整个 `--out` 目录。现在只取 `--workflow`（默认 `build-rd08-6.18.yml`）在 `--branch`（默认 `main`）上最近一次**成功**的运行，并且只替换 `openwrt-boot/` 和 bundle 压缩包。
+- `boot-once` 用 `boot_id` 判断是否真的重启了。原来固定等 12 s 后只看 `uname -r`：只要 SSH 还能连上原厂（脚本还在 quiesce，或在跳转前就失败退出），就会立即误报"回退到 5.4"并去拉排障日志。现在 `boot_id` 没变就继续等；后台命令把退出码写进 `/tmp/rd08-boot-once.log`，`boot_id` 没变且已有退出码时报告"跳转前已停止"并返回 1。`boot_id` 变了才按 `uname -r` 判断是 6.18 还是回退。主机密钥校验失败返回 3。
+
+### 8.4 safe-boot 日志时间与 quiesce 顺序
+- 日志每行带 `/proc/uptime`（`[rd08-kexec +123.45s]`）。quiesce 结束和 EXEC 之前各记录一次已用掉的 dead-man 预算，剩余不足 15 s 时告警。回退后从 `last_boot.log` 就能看出时间花在哪里。
+- quiesce 顺序改为：先卸载 Wi-Fi 主机驱动（`ecm_wifi_plugin … ipq_cnss2`，由驱动自己的 remove 路径正常关闭固件）→ 移除 PCIe 无线端点 → 按 user PD（`4ab000.remoteproc_pd1`）→ PCIe（`QCN9224_PCI1`）→ 根 Q6（`d100000.remoteproc`）的顺序停 remoteproc → 最后卸 NSS/PPE。原来是先停所有 remoteproc 再卸驱动：驱动还绑着的时候 Q6 被停掉，驱动会把它当成固件崩溃（SSR / ramdump，甚至 panic）。每个 `rmmod` 的成败都写进日志。
+
+### 8.5 模块加固
+- `ADD_SEGMENT` 要求 `dst_pa` 8 字节对齐。trampoline 在 MMU 关闭（Device 内存语义）下按 8 字节拷贝，不对齐的 64 位访问会触发对齐异常，而那时没有异常向量。loader 也会对 initrd 地址做同样的检查（DTB 原来就有）。
+- `ADD_SEGMENT` 中途失败（已追加了部分拷贝表项）会把状态标记为 poisoned：此后 `ADD_SEGMENT` / `SET_BOOT` / `EXEC` 都会被拒绝，直到 `RESET`。原来这些表项没有任何 segment 记录覆盖，重叠检查也查不到它们。
+- 已有 segment 时拒绝 `SET_BOOT`（`-EBUSY`）：已分配的源页只避开了旧的启动窗口，新窗口可能覆盖它们，trampoline 就会在读源页之前把它们覆盖掉。
+- EXEC 重新武装 WDT 前校验原厂 bark/bite：bite 不在 10–32 s 内就改用 `wdt_timeout_sec`；bark ≥ bite 时改为 bite − 1 s。
+- 测试 `tests/test_kmod_state.py`：把 `rd08_kexec.c` 原样编译成静态 aarch64 用户态程序（`tests/kmod_harness/` 提供假的 ABI 头），在 qemu-aarch64 下运行。覆盖上述各项、拷贝表与 payload 逐块一致，以及 RESET / 卸载后无内存泄漏。CI 安装 `qemu-user` 并强制运行；本地没有 qemu 时跳过，只做静态检查。

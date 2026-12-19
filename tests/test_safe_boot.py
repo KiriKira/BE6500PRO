@@ -111,6 +111,17 @@ def main() -> None:
         assert "panic=5" in text, "panic= cmdline guard missing"
         assert "/sys/class/remoteproc" in text, "clean Q6/WCSS remoteproc stop missing"
         assert "ifdown wan" in text, "PPPoE WAN teardown missing"
+        q = text[text.index("quiesce_stock_services() {"):]
+        q = q[:q.index("\n}\n")]
+        # Wi-Fi host drivers unload before any remoteproc is stopped under them,
+        # and user PDs stop before the root Q6.
+        assert q.index("rmmod_list ecm_wifi_plugin") < q.index("/sys/class/remoteproc"), \
+            "Wi-Fi drivers must be unloaded before remoteprocs are stopped"
+        assert "for pass in userpd pci root" in q, "remoteproc stop must be PD-ordered"
+        assert q.index("/sys/class/remoteproc") < q.index("rmmod_list qca_nss_ppe_bridge_mgr"), \
+            "NSS/PPE teardown should come last"
+        assert 'deadman_report "quiesce done"' in text, "dead-man budget report missing"
+        assert "[rd08-kexec +$(uptime_s)s]" in text, "log lines must carry uptime stamps"
 
         # 7. WDT bite canary: refuse while auto-boot is enabled; record a no-bite FAIL;
         #    PASS only after a real reset (different boot_id) with the stamped trace page.

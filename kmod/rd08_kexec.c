@@ -57,6 +57,14 @@ static struct {
 	 * handing the same bad pages back (previously O(n^2), could hit ENOMEM).
 	 */
 	void *reject_pages;
+
+	/*
+	 * Set when ADD_SEGMENT fails after it already appended copy entries for
+	 * part of a segment. The copy table then describes bytes that no recorded
+	 * segment owns (no overlap check covers them), so EXEC / further
+	 * ADD_SEGMENT / SET_BOOT are refused until RESET throws everything away.
+	 */
+	int poisoned;
 } g_kexec;
 
 /* Optional data symbols resolved once at init (not part of the SET_SYMS ABI). */
@@ -236,6 +244,7 @@ static void kexec_reset_state(void)
 	g_kexec.min_dst_pa = 0;
 	g_kexec.max_dst_pa = 0;
 	g_kexec.boot_set = 0;
+	g_kexec.poisoned = 0;
 	g_kexec.cur_table = NULL;
 	g_kexec.cur_table_idx = 0;
 	g_kexec.table_head_pa = 0;
@@ -285,12 +294,18 @@ static int append_copy_entry(uint64_t src_pa, uint64_t dst_pa, uint64_t len)
 	return 0;
 }
 
+static int stage_segment(const struct rd08_kexec_segment *seg);
+
 static int handle_add_segment(const struct rd08_kexec_segment *seg)
 {
-	uint64_t off;
-	uint64_t seg_end;
+	uint32_t pages_before = g_kexec.nr_pages;
 	uint32_t i;
+	int ret;
 
+	if (g_kexec.poisoned) {
+		printk(KERN_ERR "rd08_kexec: state poisoned by an earlier failed ADD_SEGMENT; RESET first\n");
+		return -EINVAL;
+	}
 	if (g_kexec.nr_segments >= RD08_MAX_SEGMENTS)
 		return -EINVAL;
 	/*
@@ -305,14 +320,39 @@ static int handle_add_segment(const struct rd08_kexec_segment *seg)
 		return -EINVAL;
 	if (!seg->user_buf)
 		return -EINVAL;
+	/*
+	 * The trampoline copies 8 bytes at a time with the MMU off, where every
+	 * data access is Device memory: a misaligned 64-bit store takes an
+	 * alignment fault there, with no vector table to catch it. Every staged
+	 * source page is page-aligned and each chunk advances dst by PAGE_SIZE,
+	 * so 8-byte alignment of dst_pa is the whole requirement.
+	 */
+	if (seg->dst_pa & 7ULL) {
+		printk(KERN_ERR "rd08_kexec: segment dst_pa 0x%llx is not 8-byte aligned\n",
+		       (unsigned long long)seg->dst_pa);
+		return -EINVAL;
+	}
 
-	seg_end = seg->dst_pa + seg->size;
 	for (i = 0; i < g_kexec.nr_segments; i++) {
 		uint64_t e0 = g_kexec.segments[i].dst_pa;
 		uint64_t e1 = e0 + g_kexec.segments[i].size;
-		if (ranges_overlap(seg->dst_pa, seg_end, e0, e1))
+		if (ranges_overlap(seg->dst_pa, seg->dst_pa + seg->size, e0, e1))
 			return -EINVAL;
 	}
+
+	ret = stage_segment(seg);
+	if (ret != 0 && g_kexec.nr_pages != pages_before) {
+		g_kexec.poisoned = 1;
+		printk(KERN_ERR "rd08_kexec: ADD_SEGMENT failed (%d) after staging %u page(s); state poisoned until RESET\n",
+		       ret, g_kexec.nr_pages - pages_before);
+	}
+	return ret;
+}
+
+static int stage_segment(const struct rd08_kexec_segment *seg)
+{
+	uint64_t off;
+	uint64_t seg_end = seg->dst_pa + seg->size;
 
 	if (g_kexec.boot_set && g_kexec.boot.range_end > g_kexec.boot.range_start) {
 		if (g_kexec.min_dst_pa == 0 || g_kexec.boot.range_start < g_kexec.min_dst_pa)
@@ -349,10 +389,10 @@ static int handle_add_segment(const struct rd08_kexec_segment *seg)
 			free_pages((unsigned long)(uintptr_t)pg, 0);
 			return -ENOMEM;
 		}
+		/* Count before appending: a failed append may still leave a table page */
+		g_kexec.nr_pages++;
 		if (append_copy_entry(pa, seg->dst_pa + off, chunk) != 0)
 			return -ENOMEM;
-
-		g_kexec.nr_pages++;
 		off += chunk;
 	}
 
@@ -432,6 +472,36 @@ static uint32_t arm_kpss_watchdog_mapped(void *wdt_base, uint32_t en_val, uint32
 	return *reg_en;
 }
 
+/*
+ * The EXEC path re-arms the WDT with the stock bark/bite so a 6.18 hang bites
+ * on the same schedule stock used (0xe2900/0xea600 ~ 28.3/29.3 s). Only trust
+ * those values when they are sane: a tiny bite would reset us during
+ * device_shutdown() or early 6.18 boot (a reboot loop back to stock), a huge
+ * one would leave a hung 6.18 sitting for minutes. Out of range -> bite=0,
+ * which makes arm_kpss_watchdog_mapped() use boot.wdt_timeout_sec instead.
+ */
+#define RD08_WDT_TICKS_PER_SEC 32768U
+#define RD08_WDT_SANE_MIN_SEC  10U
+#define RD08_WDT_SANE_MAX_SEC  32U
+
+static void sanitize_wdt_ticks(uint32_t *bark, uint32_t *bite)
+{
+	uint32_t b = *bite;
+
+	if (b < RD08_WDT_SANE_MIN_SEC * RD08_WDT_TICKS_PER_SEC ||
+	    b > RD08_WDT_SANE_MAX_SEC * RD08_WDT_TICKS_PER_SEC) {
+		printk(KERN_WARNING "rd08_kexec: stock WDT bite=0x%x outside %u..%us; using wdt_timeout_sec=%u\n",
+		       b, RD08_WDT_SANE_MIN_SEC, RD08_WDT_SANE_MAX_SEC, g_kexec.boot.wdt_timeout_sec);
+		*bark = 0U;
+		*bite = 0U;
+		return;
+	}
+	if (*bark == 0U || *bark >= b) {
+		printk(KERN_WARNING "rd08_kexec: stock WDT bark=0x%x not below bite=0x%x; bark=bite-1s\n", *bark, b);
+		*bark = b - RD08_WDT_TICKS_PER_SEC;
+	}
+}
+
 static void trace_update(struct rd08_kexec_trace *tr, uint32_t stage)
 {
 	if (!tr)
@@ -455,6 +525,10 @@ static long handle_exec(void)
 	struct rd08_alloc_node *n;
 	typedef void (*tramp_fn_t)(uint64_t copy_table_pa, uint64_t trace_pa, uint64_t entry_pa, uint64_t dtb_pa);
 
+	if (g_kexec.poisoned) {
+		printk(KERN_ERR "rd08_kexec: refusing EXEC: a partially staged segment is in the copy table; RESET and reload\n");
+		return -EINVAL;
+	}
 	if (g_kexec.nr_segments == 0 || !g_kexec.boot_set || !g_kexec.table_head_pa)
 		return -EINVAL;
 	if (!is_safe_dst_range(g_kexec.boot.entry_pa, PAGE_SIZE) ||
@@ -644,6 +718,7 @@ static long handle_exec(void)
 			return -ENODEV;
 		}
 		read_kpss_watchdog_regs(wdt_base, &orig_en, &orig_sts, &orig_bark, &orig_bite);
+		sanitize_wdt_ticks(&orig_bark, &orig_bite);
 		en_after = arm_kpss_watchdog_mapped(wdt_base, orig_en, orig_bark, orig_bite);
 		if (!(en_after & 1U)) {
 			printk(KERN_ERR "rd08_kexec: aborting exec because KPSS WDT failed to arm (EN=0x%x)\n", en_after);
@@ -1001,6 +1076,15 @@ static long kexec_dev_ioctl(void *file, unsigned int cmd, unsigned long arg)
 		if (!is_safe_dst_range(boot.entry_pa, PAGE_SIZE) ||
 		    !is_safe_dst_range(boot.dtb_pa, PAGE_SIZE))
 			return -EINVAL;
+		/*
+		 * Staged source pages were allocated outside the boot window that was
+		 * current at the time. A new window could cover them, and the
+		 * trampoline would then overwrite source pages before reading them.
+		 */
+		if (g_kexec.nr_pages || g_kexec.poisoned) {
+			printk(KERN_ERR "rd08_kexec: SET_BOOT after segments were staged; RESET first\n");
+			return -EBUSY;
+		}
 		g_kexec.boot = boot;
 		g_kexec.boot_set = 1;
 		return 0;

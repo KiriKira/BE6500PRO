@@ -48,12 +48,17 @@ test: all $(TEST_BIN_DIR)/test_fdt_patch $(TEST_BIN_DIR)/host-ramoops-dump $(TES
 	python3 $(REPO_ROOT)/tests/test_reserved_check.py $(TEST_BIN_DIR)/host-rd08-kexec-load
 	@echo "==> 5c. Running ath12k board-2.bin / RD08 Wi-Fi board-data tests..."
 	python3 $(REPO_ROOT)/tests/test_wifi_board_data.py
+	@echo "==> 5d. Running rd08_kexec.ko staging-state harness (qemu-aarch64)..."
+	python3 $(REPO_ROOT)/tests/test_kmod_state.py $(CROSS_COMPILE)gcc
 	@echo "==> 6. Running kexec-safe-boot.sh rollback & escape state-machine tests..."
 	python3 $(REPO_ROOT)/tests/test_safe_boot.py $(REPO_ROOT)/scripts/kexec-safe-boot.sh
+	@echo "==> 6b. Running seed-stock-config.sh full / partial-config tests..."
+	python3 $(REPO_ROOT)/tests/test_seed_config.py $(REPO_ROOT)/scripts/seed-stock-config.sh
 	@echo "==> 7. Running host/rd08-bringup.py offline CLI & bundle tests..."
 	python3 $(REPO_ROOT)/tests/test_bringup_cli.py $(REPO_ROOT)/host/rd08-bringup.py
 	@echo "==> 8. Checking POSIX / Bash shell syntax..."
 	sh -n $(REPO_ROOT)/scripts/kexec-safe-boot.sh
+	sh -n $(REPO_ROOT)/scripts/seed-stock-config.sh
 	sh -n $(REPO_ROOT)/openwrt/files/lib/preinit/75_rd08_isolated_overlay
 	sh -n $(REPO_ROOT)/openwrt/files/etc/init.d/rd08-healthcheck
 	sh -n $(REPO_ROOT)/openwrt/files/usr/sbin/rd08-reboot-stock
