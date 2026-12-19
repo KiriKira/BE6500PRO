@@ -287,10 +287,11 @@ current_boot_id() {
 }
 
 # WDT bite canary: wedge stock the way EXEC leaves it after `msr daifset`
-# (IRQs masked, CPU0 only, nobody petting) and let the KPSS WDT bite. PASS =
-# the board resets and STOCK boots by itself. FAIL = it never comes back (stuck
-# in Qualcomm download/crashdump mode -> power-cycle) or no bite at all. The
-# rollback design depends on PASS, so run this before the first boot-once.
+# (IRQs masked, CPU0 only, nobody petting) and let the KPSS WDT bite.
+# Stock 5.4 exposes no hardware reset-reason register, so the best obtainable
+# result from `wdt-canary-result` is INCONCLUSIVE (rc=2) with trace_preserved=yes.
+# FAIL (rc=1, no bite) or never returning (stuck in Qualcomm download/crashdump
+# mode -> power-cycle) means the rollback net is broken: do NOT run boot-once.
 cmd_wdt_canary() {
 	local sec="${1:-10}"
 	local loader="$BOOT_DIR/rd08-kexec-load"
@@ -714,7 +715,7 @@ cmd_disable_auto() {
 cmd_dump_log() {
 	local dumper="$BOOT_DIR/ramoops-dump"
 	local ko="$BOOT_DIR/rd08_kexec.ko"
-	local loaded_here=0 meta_line="" saved_trace_pa="" saved_attempt_id="" owned_out="" trace_attempt_id=""
+	local loaded_here=0 meta_line="" saved_trace_pa="" saved_attempt_id="" trace_src="" owned_out="" trace_attempt_id=""
 
 	if [ ! -c /dev/rd08_kexec ] && [ -f "$ko" ]; then
 		if ! lsmod 2>/dev/null | grep -q '^rd08_kexec '; then
@@ -735,9 +736,26 @@ cmd_dump_log() {
 					0x*) saved_trace_pa="$(echo "$meta_line" | awk '{print $1}')" ;;
 				esac
 			fi
+			[ -n "$saved_trace_pa" ] && trace_src="last_trace_pa"
+		fi
+		# Trusted fallback: boot-once truncates $LAST_BOOT_LOG at the start of every
+		# attempt. If $LAST_TRACE_PA_FILE is absent (e.g. --allow-trace-file-fail),
+		# recover BOTH trace_pa and attempt_id together from the current attempt's log.
+		if [ -z "$saved_trace_pa" ] && [ -f "$LAST_BOOT_LOG" ]; then
+			meta_line="$(grep 'module-owned PA 0x.*attempt_id=0x' "$LAST_BOOT_LOG" 2>/dev/null | tail -n 1 | tr -d '\r\n')"
+			if [ -n "$meta_line" ]; then
+				local rec_pa rec_id
+				rec_pa="$(echo "$meta_line" | sed -n 's/.*module-owned PA \(0x[0-9a-fA-F][0-9a-fA-F]*\).*/\1/p')"
+				rec_id="$(echo "$meta_line" | sed -n 's/.*attempt_id=\(0x[0-9a-fA-F][0-9a-fA-F]*\).*/\1/p')"
+				if [ -n "$rec_pa" ] && [ -n "$rec_id" ]; then
+					saved_trace_pa="$rec_pa"
+					saved_attempt_id="$rec_id"
+					trace_src="last_boot.log"
+				fi
+			fi
 		fi
 		if [ -n "$saved_trace_pa" ]; then
-			echo "--- owned page $saved_trace_pa (expected attempt_id=${saved_attempt_id:-none}) ---"
+			echo "--- owned page $saved_trace_pa (source=$trace_src expected attempt_id=${saved_attempt_id:-none}) ---"
 			owned_out="$("$dumper" --kexec-dev "$KEXEC_DEV" --addr "$saved_trace_pa" --dump-trace 2>&1)" || true
 			echo "$owned_out"
 			trace_attempt_id="$(echo "$owned_out" | sed -n 's/.*attempt_id *: *\(0x[0-9a-fA-F]*\).*/\1/p' | head -n 1)"

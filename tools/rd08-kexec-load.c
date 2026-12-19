@@ -308,6 +308,47 @@ static int verify_stage2_reserved(const uint8_t *dtb, size_t len)
 	return unprotected;
 }
 
+/*
+ * Verify that the dynamically allocated Stage-1 trace page does NOT overlap
+ * ANY active reserved region in the Stage-2 DTB (/reserved-memory or
+ * /memreserve/, regardless of no-map/reusable). Adding /memreserve/ on top of
+ * a Stage-2 firmware/remoteproc region (e.g. q6_region/wcss) does not stop
+ * firmware DMA from overwriting the trace page.
+ */
+static int verify_trace_not_reserved(const uint8_t *dtb, size_t len,
+                                     uint64_t trace_pa, uint64_t trace_size)
+{
+	static uint64_t rs[256], rsz[256];
+	static uint32_t rfl[256];
+	size_t nr = 0, i;
+	uint64_t trace_end = trace_pa + trace_size;
+
+	if (trace_size == 0 || trace_end < trace_pa) {
+		fprintf(stderr, "ERROR: invalid trace range [0x%llx..+0x%llx)\n",
+		        (unsigned long long)trace_pa, (unsigned long long)trace_size);
+		return -EINVAL;
+	}
+	if (fdt_collect_reserved_ex(dtb, len, rs, rsz, rfl, 256, &nr) != 0) {
+		fprintf(stderr, "ERROR: could not parse reserved regions from stage-2 DTB for trace conflict check\n");
+		return -EINVAL;
+	}
+	for (i = 0; i < nr; i++) {
+		uint64_t r_start = rs[i];
+		uint64_t r_end = rs[i] + rsz[i];
+		if (r_end < r_start)
+			r_end = UINT64_MAX;
+		if (trace_pa < r_end && trace_end > r_start) {
+			fprintf(stderr,
+			        "ERROR: owned trace PA [0x%llx..0x%llx) overlaps stage-2 DTB reserved region [0x%llx..0x%llx) (flags=0x%x)\n",
+			        (unsigned long long)trace_pa, (unsigned long long)trace_end,
+			        (unsigned long long)r_start, (unsigned long long)r_end,
+			        rfl[i]);
+			return -EINVAL;
+		}
+	}
+	return 0;
+}
+
 static uint64_t lookup_kallsyms(const char *path, const char *sym_name)
 {
 	FILE *fp = fopen(path, "r");
@@ -452,6 +493,8 @@ static int write_text_file_synced(const char *path, const char *text)
 	int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
 	size_t len = strlen(text);
 	size_t off = 0;
+	const char *slash;
+
 	if (fd < 0)
 		return -errno;
 	while (off < len) {
@@ -464,8 +507,34 @@ static int write_text_file_synced(const char *path, const char *text)
 		}
 		off += (size_t)w;
 	}
-	fsync(fd);
-	close(fd);
+	if (fsync(fd) != 0) {
+		int err = -errno;
+		close(fd);
+		return err;
+	}
+	if (close(fd) != 0)
+		return -errno;
+
+	/* Sync parent directory entry so a newly created metadata file survives warm reset. */
+	slash = strrchr(path, '/');
+	if (slash) {
+		char dir_buf[512];
+		size_t dlen = (slash == path) ? 1 : (size_t)(slash - path);
+		if (dlen < sizeof(dir_buf)) {
+			int dfd;
+			memcpy(dir_buf, path, dlen);
+			dir_buf[dlen] = '\0';
+			dfd = open(dir_buf, O_RDONLY | O_DIRECTORY);
+			if (dfd >= 0) {
+				if (fsync(dfd) != 0 && errno != EINVAL && errno != EROFS && errno != EBADF) {
+					int err = -errno;
+					close(dfd);
+					return err;
+				}
+				close(dfd);
+			}
+		}
+	}
 	return 0;
 }
 
@@ -598,7 +667,9 @@ static void usage(const char *argv0)
 		"  --wdt-canary <sec>       DIAGNOSTIC: wedge stock with IRQs masked and let the HW WDT bite\n"
 		"                           (proves a bite returns to stock, not download mode; resets the board)\n"
 		"  --canary-file <path>     Record owned trace_pa + stamp here before arming --wdt-canary\n"
-		"  --trace-pa-file <path>   Record module-owned flight-recorder PA here before --exec\n",
+		"  --trace-pa-file <path>   Record module-owned flight-recorder PA + attempt_id here before --exec\n"
+		"  --allow-trace-file-fail  Proceed with --exec even if persisting --trace-pa-file fails\n"
+		"  --check-trace-pa <hex>   Validate a candidate trace PA against RAM & stage-2 DTB reserved regions\n",
 		argv0, (unsigned long long)RD08_DEFAULT_ENTRY_PA);
 }
 
@@ -612,10 +683,10 @@ int main(int argc, char **argv)
 	const char *canary_file = NULL;
 	const char *trace_pa_file = NULL;
 	uint64_t entry_base_pa = RD08_DEFAULT_ENTRY_PA;
-	uint64_t dtb_pa = 0, initrd_pa = 0;
+	uint64_t dtb_pa = 0, initrd_pa = 0, check_trace_pa = 0;
 	int wdt_sec = 30;
 	int do_dry_run = 0, do_kmod_dry_run = 0, do_exec = 0, do_check_reserved = 0;
-	int skip_dev_shut = 0, skip_syscore = 0;
+	int skip_dev_shut = 0, skip_syscore = 0, allow_trace_file_fail = 0;
 	int wdt_canary_sec = 0;
 	int i;
 
@@ -648,6 +719,8 @@ int main(int argc, char **argv)
 		else if (strcmp(argv[i], "--wdt-canary") == 0 && i + 1 < argc) wdt_canary_sec = atoi(argv[++i]);
 		else if (strcmp(argv[i], "--canary-file") == 0 && i + 1 < argc) canary_file = argv[++i];
 		else if (strcmp(argv[i], "--trace-pa-file") == 0 && i + 1 < argc) trace_pa_file = argv[++i];
+		else if (strcmp(argv[i], "--allow-trace-file-fail") == 0) allow_trace_file_fail = 1;
+		else if (strcmp(argv[i], "--check-trace-pa") == 0 && i + 1 < argc) check_trace_pa = strtoull(argv[++i], NULL, 0);
 		else {
 			usage(argv[0]);
 			return 2;
@@ -784,9 +857,24 @@ int main(int argc, char **argv)
 			return 1;
 		}
 		if (do_check_reserved && !do_exec && !do_kmod_dry_run) {
+			if (check_trace_pa != 0ULL) {
+				if (validate_pa_range("trace", check_trace_pa, RD08_TRACE_SIZE, ram, n_ram, rsv, n_rsv) != 0 ||
+				    verify_trace_not_reserved(dtb_buf, dtb_len, check_trace_pa, RD08_TRACE_SIZE) != 0) {
+					free(kern_buf); free(dtb_buf); free(initrd_buf); free(patched_dtb);
+					return 1;
+				}
+			}
 			printf("CHECK-RESERVED PASSED.\n");
 			free(kern_buf); free(dtb_buf); free(initrd_buf); free(patched_dtb);
 			return 0;
+		}
+	}
+
+	if (check_trace_pa != 0ULL) {
+		if (validate_pa_range("trace", check_trace_pa, RD08_TRACE_SIZE, ram, n_ram, rsv, n_rsv) != 0 ||
+		    verify_trace_not_reserved(dtb_buf, dtb_len, check_trace_pa, RD08_TRACE_SIZE) != 0) {
+			free(kern_buf); free(dtb_buf); free(initrd_buf); free(patched_dtb);
+			return 1;
 		}
 	}
 
@@ -906,6 +994,27 @@ int main(int argc, char **argv)
 			uint8_t *dtb_with_trace = NULL;
 			size_t dtb_with_trace_len = 0;
 
+			/*
+			 * Verify the module-owned trace PA lies in safe RAM, does not
+			 * overlap any stock /proc/iomem reserved region or stage-2
+			 * segment, AND does not overlap any existing Stage-2 DTB
+			 * /reserved-memory or /memreserve/ region (e.g. q6_region/wcss)
+			 * before adding our own /memreserve/ entry.
+			 */
+			if (validate_pa_range("trace", kst.trace_pa, RD08_TRACE_SIZE, ram, n_ram, rsv, n_rsv) != 0 ||
+			    verify_trace_not_reserved(dtb_buf, dtb_len, kst.trace_pa, RD08_TRACE_SIZE) != 0 ||
+			    (kst.trace_pa < kernel_load_pa + kernel_mem_sz && kst.trace_pa + RD08_TRACE_SIZE > kernel_load_pa) ||
+			    (kst.trace_pa < dtb_pa + patched_dtb_len + RD08_DTB_TRACE_SLACK && kst.trace_pa + RD08_TRACE_SIZE > dtb_pa) ||
+			    (initrd_buf && kst.trace_pa < initrd_pa + initrd_len && kst.trace_pa + RD08_TRACE_SIZE > initrd_pa)) {
+				fprintf(stderr,
+				        "ERROR: owned trace page 0x%llx conflicts with safe RAM, stage-2 DTB reserved regions, or staged segments\n",
+				        (unsigned long long)kst.trace_pa);
+				ioctl(kfd, RD08_KEXEC_IOC_RESET, 0);
+				close(kfd);
+				if (do_exec) reonline_secondary_cpus();
+				return 1;
+			}
+
 			if (fdt_patch_chosen_ex(dtb_buf, dtb_len, cmdline,
 			                        initrd_buf ? initrd_pa : 0ULL,
 			                        initrd_buf ? (initrd_pa + initrd_len) : 0ULL,
@@ -944,11 +1053,26 @@ int main(int argc, char **argv)
 
 			if (trace_pa_file) {
 				char buf[128];
+				int wrc;
 				snprintf(buf, sizeof(buf), "trace_pa=0x%llx attempt_id=0x%016llx\n",
 				         (unsigned long long)kst.trace_pa,
 				         (unsigned long long)attempt_id);
-				if (write_text_file_synced(trace_pa_file, buf) != 0)
-					perror("WARN: write(--trace-pa-file)");
+				wrc = write_text_file_synced(trace_pa_file, buf);
+				if (wrc != 0) {
+					if (allow_trace_file_fail) {
+						fprintf(stderr,
+						        "WARN: failed to persist --trace-pa-file '%s': %s (continuing due to --allow-trace-file-fail)\n",
+						        trace_pa_file, strerror(-wrc));
+					} else {
+						fprintf(stderr,
+						        "ERROR: failed to persist --trace-pa-file '%s': %s (refusing EXEC; pass --allow-trace-file-fail to override)\n",
+						        trace_pa_file, strerror(-wrc));
+						ioctl(kfd, RD08_KEXEC_IOC_RESET, 0);
+						close(kfd);
+						if (do_exec) reonline_secondary_cpus();
+						return 1;
+					}
+				}
 			}
 		}
 

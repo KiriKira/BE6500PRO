@@ -164,11 +164,14 @@ static int is_safe_dst_range(uint64_t pa, uint64_t size)
 
 /*
  * Allocate a 4KB kernel page whose hardware-translated physical address does NOT
- * fall into [avoid_start, avoid_end), ramoops, or kexec Flight Recorder trace page.
- * Rejected pages are held temporarily to defeat PCP LIFO reuse and freed once
- * a valid page is obtained.
+ * fall into [avoid_start, avoid_end), ramoops, or legacy diagnostic trace page.
+ * When max_pa > min_pa, the returned PA is also constrained to [min_pa, max_pa).
+ * Rejected pages are held persistently until kexec_reset_state() to defeat PCP
+ * LIFO reuse.
  */
-static void *alloc_safe_page(uint64_t avoid_start, uint64_t avoid_end, uint64_t *out_pa)
+static void *alloc_safe_page_bounded(uint64_t min_pa, uint64_t max_pa,
+                                     uint64_t avoid_start, uint64_t avoid_end,
+                                     uint64_t *out_pa)
 {
 	void *chosen = NULL;
 	uint64_t pa = 0;
@@ -180,6 +183,7 @@ static void *alloc_safe_page(uint64_t avoid_start, uint64_t avoid_end, uint64_t 
 			break;
 		pa = arm64_va_to_pa_hw(pg);
 		if (pa != 0 &&
+		    !(max_pa > min_pa && (pa < min_pa || (pa + PAGE_SIZE) > max_pa)) &&
 		    !ranges_overlap(pa, pa + PAGE_SIZE, RD08_RAMOOPS_ADDR, RD08_TRACE_PHYS_ADDR + RD08_TRACE_SIZE) &&
 		    !(avoid_end > avoid_start && ranges_overlap(pa, pa + PAGE_SIZE, avoid_start, avoid_end))) {
 			chosen = pg;
@@ -199,6 +203,11 @@ static void *alloc_safe_page(uint64_t avoid_start, uint64_t avoid_end, uint64_t 
 	if (chosen && out_pa)
 		*out_pa = pa;
 	return chosen;
+}
+
+static void *alloc_safe_page(uint64_t avoid_start, uint64_t avoid_end, uint64_t *out_pa)
+{
+	return alloc_safe_page_bounded(0ULL, 0ULL, avoid_start, avoid_end, out_pa);
 }
 
 static void free_reject_pages(void)
@@ -268,6 +277,8 @@ static int ensure_owned_trace_page(uint64_t avoid_start, uint64_t avoid_end)
 	int i;
 
 	if (g_kexec.trace_va &&
+	    g_kexec.trace_pa >= RD08_SAFE_RAM_START &&
+	    (g_kexec.trace_pa + PAGE_SIZE) <= RD08_SAFE_RAM_END &&
 	    !(avoid_end > avoid_start &&
 	      ranges_overlap(g_kexec.trace_pa, g_kexec.trace_pa + PAGE_SIZE, avoid_start, avoid_end))) {
 		return 0;
@@ -279,13 +290,17 @@ static int ensure_owned_trace_page(uint64_t avoid_start, uint64_t avoid_end)
 	}
 
 	/*
-	 * Prefer a low-PA owned page (< 0x60000000) to maximize survival past
-	 * stock 5.4's top-down boot allocator, while strictly using memory we
-	 * legitimately own from __get_free_pages() (never unowned fixed RAM).
+	 * Restrict the owned flight-recorder page to [RD08_SAFE_RAM_START,
+	 * RD08_SAFE_RAM_END) (0x56300000..0x7e000000) so it can NEVER land in
+	 * stock-5.4 RAM that overlaps Stage-2 firmware carveouts (e.g.
+	 * 0x4d300000..0x4d900000 inside Stage-2 q6_region/wcss) or ramoops.
+	 * Within that safe window, prefer the lowest PA (< 0x60000000) to
+	 * maximize survival past stock 5.4's top-down boot allocator.
 	 */
 	for (i = 0; i < 32; i++) {
 		uint64_t pa = 0;
-		void *pg = alloc_safe_page(avoid_start, avoid_end, &pa);
+		void *pg = alloc_safe_page_bounded(RD08_SAFE_RAM_START, RD08_SAFE_RAM_END,
+		                                   avoid_start, avoid_end, &pa);
 		if (!pg)
 			break;
 		if (!best_pg || pa < best_pa) {
@@ -728,6 +743,14 @@ static long handle_exec(void)
 	 */
 	if (!g_kexec.trace_va || !g_kexec.trace_pa) {
 		printk(KERN_ERR "rd08_kexec: no owned trace page (SET_BOOT allocates it)\n");
+		return -EINVAL;
+	}
+	if (g_kexec.trace_pa < RD08_SAFE_RAM_START ||
+	    (g_kexec.trace_pa + PAGE_SIZE) > RD08_SAFE_RAM_END) {
+		printk(KERN_ERR "rd08_kexec: trace page 0x%llx outside safe RAM [0x%llx..0x%llx)\n",
+		       (unsigned long long)g_kexec.trace_pa,
+		       (unsigned long long)RD08_SAFE_RAM_START,
+		       (unsigned long long)RD08_SAFE_RAM_END);
 		return -EINVAL;
 	}
 	if (ranges_overlap(g_kexec.trace_pa, g_kexec.trace_pa + PAGE_SIZE,

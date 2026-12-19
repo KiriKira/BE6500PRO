@@ -125,7 +125,7 @@ IOMEM = """40000000-49afffff : System RAM
 """
 
 
-def run_check(loader, dtb_bytes, expect_ok):
+def run_check(loader, dtb_bytes, expect_ok, extra_args=None):
     with tempfile.TemporaryDirectory() as d:
         kp = os.path.join(d, "Image")
         dp = os.path.join(d, "rd08.dtb")
@@ -133,11 +133,11 @@ def run_check(loader, dtb_bytes, expect_ok):
         kp_f = open(kp, "wb"); kp_f.write(make_arm64_image()); kp_f.close()
         open(dp, "wb").write(dtb_bytes)
         open(ip, "w").write(IOMEM)
-        r = subprocess.run(
-            [loader, "--kernel", kp, "--dtb", dp, "--iomem", ip,
-             "--kallsyms", "/dev/null", "--entry", "0x58000000", "--check-reserved"],
-            capture_output=True, text=True,
-        )
+        cmd = [loader, "--kernel", kp, "--dtb", dp, "--iomem", ip,
+               "--kallsyms", "/dev/null", "--entry", "0x58000000", "--check-reserved"]
+        if extra_args:
+            cmd += extra_args
+        r = subprocess.run(cmd, capture_output=True, text=True)
         ok = (r.returncode == 0)
         if ok != expect_ok:
             print("FAIL: expected ok=%s got rc=%d\nSTDOUT:%s\nSTDERR:%s"
@@ -214,6 +214,17 @@ def main():
     # Explicit status="okay" still counts -> accepted.
     ok = [x if x[0] != "rsvd_vendor@56200000" else x + ("okay",) for x in FULL_RESERVED]
     run_check(loader, build_dtb(ok), expect_ok=True)
+
+    # PR3-r2 P2 #2: trace PA inside stock RAM that overlaps Stage-2 wcss/q6_region
+    # (0x4d400000 in [0x4a900000..0x4d900000)) must be rejected; safe PA 0x57000000 accepted.
+    run_check(loader, build_dtb(FULL_RESERVED), expect_ok=True, extra_args=["--check-trace-pa", "0x57000000"])
+    run_check(loader, build_dtb(FULL_RESERVED), expect_ok=False, extra_args=["--check-trace-pa", "0x4d400000"])
+    # Even inside [0x56300000..0x7e000000), a Stage-2 DTB reserved-memory node at 0x57000000 must reject it.
+    extra_rsv = FULL_RESERVED + [("extra_fw@57000000", 0x57000000, 0x00010000, None, {"no-map": False, "reusable": True})]
+    r = run_check(loader, build_dtb(extra_rsv), expect_ok=False, extra_args=["--check-trace-pa", "0x57000000"])
+    if "overlaps stage-2 DTB reserved region" not in r.stderr:
+        print("FAIL: expected stage-2 DTB trace conflict error\nSTDERR:%s" % r.stderr)
+        sys.exit(1)
 
     print("test_reserved_check: ALL PASSED")
 

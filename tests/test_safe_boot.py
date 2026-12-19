@@ -248,12 +248,28 @@ def main() -> None:
         res = run_safe_boot(script, "dump-log", canary_env)
         assert "attempt_id: STALE" in res.stdout, res.stdout
 
+        # 8b. Trusted fallback: when last_trace_pa is missing, dump-log recovers BOTH
+        #     trace_pa and attempt_id together from the current attempt's last_boot.log.
+        (state_dir / "last_trace_pa").unlink()
+        (state_dir / "last_boot.log").write_text(
+            "=== Stage-1 kexec attempt ===\n"
+            "  trace  : module-owned PA 0x5a001000 attempt_id=0x1122334455667788 (4 KiB, added to /memreserve/)\n",
+            encoding="utf-8")
+        res = run_safe_boot(script, "dump-log", canary_env)
+        assert "source=last_boot.log" in res.stdout, res.stdout
+        assert "--addr 0x5a001000 --dump-trace" in res.stdout, res.stdout
+        assert "attempt_id: MATCH (0x1122334455667788)" in res.stdout, res.stdout
+        # Must NOT recover a bare PA without attempt_id.
+        (state_dir / "last_boot.log").write_text("  trace  : module-owned PA 0x5a001000\n", encoding="utf-8")
+        res = run_safe_boot(script, "dump-log", canary_env)
+        assert "(no last_trace_pa recorded)" in res.stdout, res.stdout
+
         # 9. Preinit overlay must NOT blindly fall back to ${ubi_dev}_0 when named volume is absent.
         preinit = pathlib.Path(script).resolve().parent.parent / "openwrt/files/lib/preinit/75_rd08_isolated_overlay"
         preinit_txt = preinit.read_text(encoding="utf-8")
         assert 'ubi_vol="/dev/${ubi_dev}_0"' not in preinit_txt, "preinit must not fall back blindly to _0"
 
-    print("safe-boot state machine tests passed (9 cases)")
+    print("safe-boot state machine tests passed (10 cases)")
 
 
 if __name__ == "__main__":

@@ -13,7 +13,7 @@
 #include <stdarg.h>
 #include "../../kmod/rd08_kexec.c"
 
-#define FAKE_PA_BASE 0x48000000ULL
+#define FAKE_PA_BASE 0x56400000ULL
 #define MAX_PAGES    4096
 
 static struct { void *va; uint64_t pa; } g_pages[MAX_PAGES];
@@ -314,11 +314,17 @@ int main(void)
 	}
 	__cpu_online_mask = 1UL;
 
-	/* --- New-5: first segment starting above boot.range_start must NOT raise min_dst_pa --- */
-	CHECK(ioc(RD08_KEXEC_IOC_RESET, NULL) == 0, "RESET for min_dst_pa check");
+	/* --- New-5 & PR3-r2 P2 #2: trace page must skip Stage-2 firmware zone (e.g. 0x4d400000 in Q6) --- */
+	CHECK(ioc(RD08_KEXEC_IOC_RESET, NULL) == 0, "RESET for min_dst_pa and trace safe-range check");
 	{
 		uint64_t tpa = 0;
-		CHECK(ioc(RD08_KEXEC_IOC_ALLOC_TRACE, &tpa) == 0 && tpa != 0, "ALLOC_TRACE returns owned PA");
+		g_bad_pa = 0x4d400000ULL;
+		g_bad_pa_left = 2;
+		CHECK(ioc(RD08_KEXEC_IOC_ALLOC_TRACE, &tpa) == 0 &&
+		      tpa >= RD08_SAFE_RAM_START && (tpa + PAGE_SIZE) <= RD08_SAFE_RAM_END &&
+		      g_bad_pa_left == 0,
+		      "ALLOC_TRACE skipped 0x4d400000 (Stage-2 Q6 overlap) and returned safe PA 0x%llx",
+		      (unsigned long long)tpa);
 	}
 	CHECK(set_boot() == 0, "SET_BOOT for min_dst_pa check");
 	CHECK(add_seg(WIN_START + 0x2000000ULL, 4096, -1) == 0, "stage DTB segment above boot.range_start first");

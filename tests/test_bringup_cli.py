@@ -184,8 +184,11 @@ def check_boot_once_logic(mod, parser):
     # GPT #6 / PR3 #3: verify-618 failure must propagate non-zero without retry; non-6.18 6.x must not pass.
     rc, st = run([("OLD",), None, ("NEW618",)], verify_seq=[1])
     assert rc == 1 and st["verify"] == 1, st["calls"]
-    # PR3 #3: transient SSH error in cmd_verify_618 retries within deadline; HostKeyError returns 3.
+    # PR3 #3 + PR3-r2 P2 #1: transient SSH error or rc=255 in cmd_verify_618 retries within deadline;
+    # HostKeyError returns 3; real non-255 acceptance failure propagates immediately without retry.
     rc, st = run([("OLD",), ("NEW618",), ("NEW618",)], verify_seq=[ConnectionResetError("drop"), 0])
+    assert rc == 0 and st["verify"] == 2, st
+    rc, st = run([("OLD",), ("NEW618",), ("NEW618",)], verify_seq=[255, 0])
     assert rc == 0 and st["verify"] == 2, st
     rc, st = run([("OLD",), ("NEW618",)], verify_seq=[mod.HostKeyError("changed", "SHA256:z")])
     assert rc == 3 and st["verify"] == 1, st
@@ -193,8 +196,10 @@ def check_boot_once_logic(mod, parser):
     assert rc == 1 and st["verify"] == 0, st["calls"]
     rc, st = run([("OLD",), None, ("RB54",)])
     assert rc == 1 and st["dump"] == 1, st["calls"]
-    # PR3 #3: transient SSH error in cmd_dump_log retries within deadline; HostKeyError returns 3.
+    # PR3 #3 + PR3-r2 P2 #1: transient SSH error or rc=255 in cmd_dump_log retries within deadline; HostKeyError returns 3.
     rc, st = run([("OLD",), ("RB54",), ("RB54",)], dump_seq=[ConnectionResetError("drop"), 0])
+    assert rc == 1 and st["dump"] == 2, st
+    rc, st = run([("OLD",), ("RB54",), ("RB54",)], dump_seq=[255, 0])
     assert rc == 1 and st["dump"] == 2, st
     rc, st = run([("OLD",), ("RB54",)], dump_seq=[mod.HostKeyError("changed", "SHA256:y")])
     assert rc == 3 and st["dump"] == 1, st
@@ -202,6 +207,54 @@ def check_boot_once_logic(mod, parser):
     assert rc == 1 and st["dump"] == 0 and st["verify"] == 0, st["calls"]
     rc, st = run([("OLD",), mod.HostKeyError("new key", "SHA256:x")])
     assert rc == 3, st["calls"]
+
+    # PR3-r2 P2 #1: system-SSH rc=255 classifies HostKeyError vs SSHTransportError cleanly,
+    # and cmd_dump_log refuses to write a bogus save file on non-zero/transport failure.
+    with tempfile.TemporaryDirectory() as tmp:
+        kh = pathlib.Path(tmp) / "kh"
+        sys_ns = parser.parse_args(["--use-system-ssh", "--known-hosts", str(kh), "preflight"])
+        saved_sub = mod.subprocess.run
+        try:
+            mod.subprocess.run = lambda *a, **kw: subprocess.CompletedProcess(
+                a[0], 255, b"", b"ssh: connect to host 192.168.31.1 port 22: Connection reset by peer\n")
+            try:
+                mod.run_remote(sys_ns, "uname -r")
+                raise AssertionError("expected SSHTransportError on system ssh rc=255")
+            except mod.SSHTransportError:
+                pass
+
+            mod.subprocess.run = lambda *a, **kw: subprocess.CompletedProcess(
+                a[0], 255, b"", b"@@@@@@@@@@@@@@@@@@@@@@@@\n@ WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED! @\nHost key verification failed.\n")
+            try:
+                mod.run_remote(sys_ns, "uname -r")
+                raise AssertionError("expected HostKeyError on system ssh host key failure")
+            except mod.HostKeyError:
+                pass
+        finally:
+            mod.subprocess.run = saved_sub
+
+        # cmd_dump_log must NOT save an incomplete file on rc != 0 and must raise on rc == 255.
+        save_p = pathlib.Path(tmp) / "postmortem.log"
+        dump_ns = parser.parse_args(["--password", "x", "dump-log", "--save", str(save_p)])
+        saved_rr = mod.run_remote
+        try:
+            mod.run_remote = lambda *a, **kw: (255, "", "connection reset")
+            try:
+                mod.cmd_dump_log(dump_ns)
+                raise AssertionError("expected SSHTransportError on dump-log rc=255")
+            except mod.SSHTransportError:
+                pass
+            assert not save_p.exists(), "must not save postmortem on rc=255"
+
+            mod.run_remote = lambda *a, **kw: (1, "partial", "err")
+            assert mod.cmd_dump_log(dump_ns) == 1
+            assert not save_p.exists(), "must not save incomplete postmortem on rc=1"
+
+            mod.run_remote = lambda *a, **kw: (0, "full log\n", "")
+            assert mod.cmd_dump_log(dump_ns) == 0
+            assert save_p.is_file() and "full log" in save_p.read_text(encoding="utf-8")
+        finally:
+            mod.run_remote = saved_rr
 
 
 def check_fetch_logic(mod, parser):

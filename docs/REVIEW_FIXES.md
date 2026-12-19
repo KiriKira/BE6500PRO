@@ -245,3 +245,12 @@ kexec 不走 reboot notifier。如果 WDT 咬复位时高通 download（crashdum
 1. `kexec-safe-boot.sh wdt-canary` 的提示日志去掉了遗留的 `PASS ... (fixed low page and/or owned page)`，改为说明：能拿到的最好结果是 `INCONCLUSIVE rc=2` + `trace_preserved=yes`；没咬（FAIL）或路由器回不来时不要 boot-once。
 2. README 第 5 步改为按退出码判断 canary 结果（2 / 4 / 1 或回不来），不再写「不通过就不要 boot-once」。README 目录树与 `docs/ARCHITECTURE.md` 中把 `0x57f00000` 当主黑匣子的描述，改为模块自有页 + `attempt_id`。
 3. `rd08-kexec-load` 在 `SET_BOOT` 之后如果 `STATUS` 失败或 `trace_pa == 0`，直接报错、复位模块并恢复副核，不再静默跳过 `/memreserve/` 和 `last_trace_pa`。
+
+## 13. PR #3 复审 3 项 P2 与收口修复
+
+针对 PR #3（`ac82ee6`）复审发现的 3 项 P2 与低优先级项收口如下：
+
+1. **统一区分 SSH 传输/密钥失败与远端命令退出码（P2）**：`host/rd08-bringup.py` 新增 `SSHTransportError`。`PureSSHv2Client.exec_cmd()` 在未收到 `exit-status` 时抛出 `SSHTransportError`（不再静默返回 `255`）；`--use-system-ssh` 在 `rc == 255` 时按 `stderr` 明确区分 `HostKeyError`（返回 `3`）与 `SSHTransportError`（在原 `deadline` 内重试）；`cmd_dump_log()` 不再于失败时落盘残缺日志，`cmd_boot_once()` 检查其返回值并重试传输失败。
+2. **自有 trace 页双层避让 Stage-2 固件保留区（P2）**：`kmod/rd08_kexec.c` 的 `ensure_owned_trace_page()` 通过 `alloc_safe_page_bounded()` 将自有页严格限定在 `[RD08_SAFE_RAM_START, RD08_SAFE_RAM_END)`（`0x56300000..0x7e000000`），彻底避开原厂 RAM 与 Stage-2 `q6_region`/`wcss` 的 `[0x4d300000, 0x4d900000)` 交集；`tools/rd08-kexec-load.c` 在注入 `/memreserve/` 前额外用 `verify_trace_not_reserved()` 检查 Stage-2 DTB 全部活跃 `/reserved-memory` 与 `/memreserve/`，存在任何冲突即报错复位。
+3. **trace 元数据落盘错误传播与可信日志恢复（P2）**：`write_text_file_synced()` 检查 `fsync()`、`close()` 并同步父目录项；显式指定 `--trace-pa-file` 时，写入失败默认中止 `EXEC`（除非显式传入 `--allow-trace-file-fail`）；`kexec-safe-boot.sh dump-log` 在 `last_trace_pa` 缺失时可从本次截断重写的 `last_boot.log` 成对恢复 `PA + attempt_id`。
+4. **CI 拆分为独立轻量 workflow 与注释同步**：新增 `.github/workflows/stage1-tests.yml`（覆盖 `pull_request` 与 `push: main` 的全部代码/`host/**`/`tests/**`/`Makefile`），避免改单测触发 1.5 小时 OpenWrt 固件构建；清理 `scripts/kexec-safe-boot.sh` 顶部旧 `PASS` 注释并同步 PR #3 描述。

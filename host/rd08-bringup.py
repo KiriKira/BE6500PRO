@@ -156,6 +156,10 @@ class HostKeyError(RuntimeError):
         self.fingerprint = fingerprint
 
 
+class SSHTransportError(RuntimeError):
+    """Transient SSH connection or protocol error (distinct from remote command exit codes)."""
+
+
 def ssh_fingerprint(key_blob: bytes) -> str:
     """OpenSSH-style SHA256 fingerprint of a public host key blob (K_S)."""
     return "SHA256:" + base64.b64encode(hashlib.sha256(key_blob).digest()).decode("ascii").rstrip("=")
@@ -611,9 +615,11 @@ class PureSSHv2Client:
                 self._send_pkt(b"\x61" + struct.pack(">I", peer_chan))
                 break
 
-        # No exit-status (killed by a signal / connection torn down): never report success.
+        # No exit-status (killed by a signal / connection torn down): treat as transport failure.
+        if exit_code is None:
+            raise SSHTransportError("SSH channel closed without exit-status")
         return (
-            255 if exit_code is None else exit_code,
+            exit_code,
             stdout_buf.decode("utf-8", "replace"),
             stderr_buf.decode("utf-8", "replace"),
         )
@@ -659,7 +665,21 @@ def run_remote(args: argparse.Namespace, cmd: str, stdin_bytes: Optional[bytes] 
             cmd,
         ]
         res = subprocess.run(ssh_cmd, input=stdin_bytes, capture_output=True, timeout=timeout, check=False)
-        return res.returncode, res.stdout.decode("utf-8", "replace"), res.stderr.decode("utf-8", "replace")
+        out_s = res.stdout.decode("utf-8", "replace")
+        err_s = res.stderr.decode("utf-8", "replace")
+        if res.returncode == 255:
+            err_low = err_s.lower()
+            if (
+                "remote host identification has changed" in err_low
+                or "host key verification failed" in err_low
+                or "offending" in err_low
+                or "are you sure you want to continue connecting" in err_low
+            ):
+                raise HostKeyError(err_s.strip() or "system ssh host key verification failed")
+            raise SSHTransportError(
+                f"system ssh transport failure (rc=255): {err_s.strip() or 'connection failed'}"
+            )
+        return res.returncode, out_s, err_s
 
     if not pw:
         raise SystemExit("ERROR: pass --password <pw> or set RD08_SSH_PASSWORD (or use --use-system-ssh)")
@@ -840,14 +860,19 @@ def cmd_verify_618(args: argparse.Namespace) -> int:
 
 def cmd_dump_log(args: argparse.Namespace) -> int:
     rc, out, err = run_remote(args, f"sh {REMOTE_BOOT_DIR}/kexec-safe-boot.sh dump-log", timeout=45.0)
-    print(out.rstrip())
+    if out:
+        print(out.rstrip())
     if err:
         print(err.rstrip(), file=sys.stderr)
-    if args.save:
+    if rc == 255:
+        raise SSHTransportError("dump-log transport failure (rc=255)")
+    if args.save and rc == 0:
         p = pathlib.Path(args.save)
         p.parent.mkdir(parents=True, exist_ok=True)
         p.write_text(out + ("\n" + err if err else ""), encoding="utf-8")
         print(f"==> Saved postmortem log to {p}")
+    elif args.save and rc != 0:
+        print(f"==> WARN: remote dump-log failed (rc={rc}); not writing incomplete log to {args.save}", file=sys.stderr)
     return rc
 
 
@@ -925,8 +950,12 @@ def cmd_boot_once(args: argparse.Namespace) -> int:
                 except HostKeyError as e:
                     print(str(e))
                     return 3
-                except (OSError, EOFError, TimeoutError, subprocess.TimeoutExpired, RuntimeError) as e:
+                except (SSHTransportError, OSError, EOFError, TimeoutError, subprocess.TimeoutExpired, RuntimeError) as e:
                     print(f"==> Transient SSH error during verify-618 ({e}); retrying until deadline...")
+                    time.sleep(4)
+                    continue
+                if vrc == 255:
+                    print("==> Transient SSH transport failure during verify-618 (rc=255); retrying until deadline...")
                     time.sleep(4)
                     continue
                 if vrc == 0:
@@ -943,14 +972,20 @@ def cmd_boot_once(args: argparse.Namespace) -> int:
                 save_path = pathlib.Path("build") / f"postmortem-{ts}.log"
                 save_args = argparse.Namespace(**vars(args), save=str(save_path))
                 try:
-                    cmd_dump_log(save_args)
+                    drc = cmd_dump_log(save_args)
                 except HostKeyError as e:
                     print(str(e))
                     return 3
-                except (OSError, EOFError, TimeoutError, subprocess.TimeoutExpired, RuntimeError) as e:
+                except (SSHTransportError, OSError, EOFError, TimeoutError, subprocess.TimeoutExpired, RuntimeError) as e:
                     print(f"==> Transient SSH error collecting post-mortem log ({e}); retrying until deadline...")
                     time.sleep(4)
                     continue
+                if drc == 255:
+                    print("==> Transient SSH transport failure collecting post-mortem log (rc=255); retrying until deadline...")
+                    time.sleep(4)
+                    continue
+                if drc != 0:
+                    print(f"==> WARN: remote dump-log exited rc={drc}; post-mortem log collection failed.", file=sys.stderr)
                 return 1
         time.sleep(4)
 
