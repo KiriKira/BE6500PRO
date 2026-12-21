@@ -113,19 +113,29 @@ def main() -> None:
         assert "ifdown wan" in text, "PPPoE WAN teardown missing"
         q = text[text.index("quiesce_stock_services() {"):]
         q = q[:q.index("\n}\n")]
-        # Wi-Fi host drivers unload before any remoteproc is stopped under them,
-        # and user PDs stop before the root Q6.
-        assert q.index("rmmod_list ecm_wifi_plugin") < q.index("/sys/class/remoteproc"), \
-            "Wi-Fi drivers must be unloaded before remoteprocs are stopped"
-        assert "monitor smart_antenna telemetry_agent ath_pktlog" in q, \
-            "Wi-Fi leaf holders must be unloaded before wifi_3_0/qca_ol/umac/qdf"
-        assert q.index("qca_nss_ppe_tunipip6") < q.index("qca_nss_ppe_tun "), \
-            "PPE tunnel users must unload before qca_nss_ppe_tun"
-        assert q.index("qca_nss_dp") < q.index("qca_nss_ppe "), \
-            "qca_nss_dp must unload before qca_nss_ppe"
-        assert "for pass in userpd pci root" in q, "remoteproc stop must be PD-ordered"
-        assert q.index("/sys/class/remoteproc") < q.index("rmmod_list qca_nss_ppe_bridge_mgr"), \
-            "NSS/PPE teardown should come last"
+        # Hardware-verified quiesce on RD08 stock 5.4.213:
+        # 1) Stop userspace services (mi-singbox/docker/miwifi-roam/cab_meshd)
+        # 2) Stock `wifi down` stops VAPs, Q6 remoteprocs, and QCN9224 PCIe (cnss_pci_remove)
+        # 3) Must NOT touch MLD bonding netdevs (qca_ol NETDEV_DOWN / bond_destroy_mlo Oops)
+        #    and must NOT rmmod wifi_3_0 / qdf / qca_nss_dp
+        # 4) ifdown wan + bring eth0/eth1 down (GMAC close + EDMA IRQ/NAPI disable)
+        assert "DEADMAN_SEC=\"${DEADMAN_SEC:-120}\"" in text, "DEADMAN_SEC default should be 120s for rproc_shutdown budget"
+        assert 'iw dev "$mld" del' not in q, "must NOT call iw dev del on MLD (triggers bond_destroy_mlo Oops)"
+        assert 'ip link set dev "$mld" down' not in q, "must NOT bring MLD down (triggers qca_ol NETDEV_DOWN Oops)"
+        assert "for iface in hostap_mld0 bhap_mld0 bhsta_mld0" not in q, \
+            "must NOT bring *_mld0 interfaces down (triggers qca_ol strncmp('mld',3) Oops)"
+        assert "rmmod_list" not in q, "must NOT rmmod wifi_3_0/qdf/qca_nss_dp (hang/Oops on stock 5.4)"
+        assert "/etc/init.d/miwifi-roam stop" in q, "miwifi-roam must be stopped before wifi teardown"
+        assert q.index("wifi down >>") < q.index("killall hostapd wpa_supplicant cnssdaemon"), \
+            "cnssdaemon must stay alive until after wifi down finishes stopping remoteprocs"
+        assert q.index("wifi down >>") < q.index("log_remoteproc_states"), \
+            "remoteproc states must be logged after wifi down"
+        assert "for iface in pppoe-wan eth0.1 eth0.2 eth1.3 eth1.4 br-lan br-miot eth0 eth1" in q, \
+            "must bring WAN/LAN/EDMA interfaces down (GMAC close + EDMA IRQ/NAPI disable)"
+        assert "eth0_f & 1" in q and "eth1_f & 1" in q, "must verify eth0/eth1 IFF_UP==0 before kexec"
+        assert q.index("log_remoteproc_states") < q.rindex("ifdown wan"), \
+            "Wi-Fi/Q6 teardown should complete before WAN/LAN teardown"
+        assert "echo w > /proc/sysrq-trigger" in text, "dead-man must dump D-state tasks before sysrq b"
         assert "sync & sleep 5; echo b > /proc/sysrq-trigger 2>/dev/null; sleep 2; reboot -f -n" in text, \
             "dead-man must bound sync (background + 5 s), then sysrq b, then reboot -f -n"
         assert "sync; reboot -f;" not in text, "dead-man must not block on a foreground sync"
@@ -264,10 +274,26 @@ def main() -> None:
         res = run_safe_boot(script, "dump-log", canary_env)
         assert "(no last_trace_pa recorded)" in res.stdout, res.stdout
 
-        # 9. Preinit overlay must NOT blindly fall back to ${ubi_dev}_0 when named volume is absent.
+        # 9. Preinit overlay must NOT blindly fall back to ${ubi_dev}_0 when named volume is absent,
+        # and must pass a nodev UBI specifier (no /dev/ prefix) since preinit runs without devtmpfs.
         preinit = pathlib.Path(script).resolve().parent.parent / "openwrt/files/lib/preinit/75_rd08_isolated_overlay"
         preinit_txt = preinit.read_text(encoding="utf-8")
         assert 'ubi_vol="/dev/${ubi_dev}_0"' not in preinit_txt, "preinit must not fall back blindly to _0"
+        assert 'ubi_vol="${ubi_dev}_0"' not in preinit_txt, "preinit must not fall back blindly to _0"
+        assert 'ubi_vol="/dev/${v##*/}"' not in preinit_txt, "preinit must not use /dev/ node path before devtmpfs/procd"
+        assert 'ubi_vol="${v##*/}"' in preinit_txt, "preinit must mount using nodev UBI specifier (e.g. ubi9_0)"
+
+        # 10. OpenWrt 6.18 BusyBox disables the `mountpoint` applet; none of our
+        # openwrt/files scripts may invoke `mountpoint`.
+        owrt_files = pathlib.Path(script).resolve().parent.parent / "openwrt/files"
+        for p in owrt_files.rglob("*"):
+            if p.is_file():
+                txt = p.read_text(encoding="utf-8", errors="ignore")
+                for line in txt.splitlines():
+                    stripped = line.strip()
+                    if stripped.startswith("#"):
+                        continue
+                    assert "mountpoint " not in stripped, f"{p}: must not call unavailable BusyBox mountpoint applet"
 
     print("safe-boot state machine tests passed (10 cases)")
 

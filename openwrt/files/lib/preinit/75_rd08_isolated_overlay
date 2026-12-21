@@ -88,7 +88,12 @@ rd08_setup_isolated_overlay() {
 	for v in /sys/class/ubi/${ubi_dev}_[0-9]*; do
 		[ -f "$v/name" ] || continue
 		if [ "$(cat "$v/name" 2>/dev/null)" = "${RD08_UBI_VOL:-data}" ]; then
-			ubi_vol="/dev/${v##*/}"
+			# Use the nodev UBI specifier ("ubi9_0") instead of "/dev/ubi9_0":
+			# OpenWrt 6.18 builds with CONFIG_DEVTMPFS disabled and procd hotplug
+			# has not started yet during preinit, so /dev/ubi9_0 does not exist yet
+			# and Linux 6.18 fs/ubifs/super.c rejects "/dev/ubi9_0" with
+			# "Invalid source name" (-EINVAL).
+			ubi_vol="${v##*/}"
 			break
 		fi
 	done
@@ -97,7 +102,8 @@ rd08_setup_isolated_overlay() {
 		return 0
 	fi
 
-	if ! mount -t ubifs "$ubi_vol" "$mnt_point" >/dev/kmsg 2>&1; then
+	if ! mount -t ubifs "$ubi_vol" "$mnt_point" >/dev/kmsg 2>&1 && \
+	   ! mount -t ubifs "${ubi_dev}:${RD08_UBI_VOL:-data}" "$mnt_point" >/dev/kmsg 2>&1; then
 		echo "[rd08-preinit] WARN: mount ubifs $ubi_vol failed; using ephemeral tmpfs" > /dev/kmsg
 		return 0
 	fi

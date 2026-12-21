@@ -157,7 +157,8 @@ static int is_safe_dst_range(uint64_t pa, uint64_t size)
 		return 0;
 	if (pa < RD08_SAFE_RAM_START || end > RD08_SAFE_RAM_END)
 		return 0;
-	if (ranges_overlap(pa, end, RD08_RAMOOPS_ADDR, RD08_TRACE_PHYS_ADDR + RD08_TRACE_SIZE))
+	if (ranges_overlap(pa, end, RD08_RAMOOPS_ADDR, RD08_RAMOOPS_ADDR + RD08_RAMOOPS_SIZE) ||
+	    ranges_overlap(pa, end, RD08_TRACE_PHYS_ADDR, RD08_TRACE_PHYS_ADDR + RD08_TRACE_SIZE))
 		return 0;
 	return 1;
 }
@@ -184,7 +185,8 @@ static void *alloc_safe_page_bounded(uint64_t min_pa, uint64_t max_pa,
 		pa = arm64_va_to_pa_hw(pg);
 		if (pa != 0 &&
 		    !(max_pa > min_pa && (pa < min_pa || (pa + PAGE_SIZE) > max_pa)) &&
-		    !ranges_overlap(pa, pa + PAGE_SIZE, RD08_RAMOOPS_ADDR, RD08_TRACE_PHYS_ADDR + RD08_TRACE_SIZE) &&
+		    !ranges_overlap(pa, pa + PAGE_SIZE, RD08_RAMOOPS_ADDR, RD08_RAMOOPS_ADDR + RD08_RAMOOPS_SIZE) &&
+		    !ranges_overlap(pa, pa + PAGE_SIZE, RD08_TRACE_PHYS_ADDR, RD08_TRACE_PHYS_ADDR + RD08_TRACE_SIZE) &&
 		    !(avoid_end > avoid_start && ranges_overlap(pa, pa + PAGE_SIZE, avoid_start, avoid_end))) {
 			chosen = pg;
 			break;
@@ -291,36 +293,40 @@ static int ensure_owned_trace_page(uint64_t avoid_start, uint64_t avoid_end)
 
 	/*
 	 * Restrict the owned flight-recorder page to [RD08_SAFE_RAM_START,
-	 * RD08_SAFE_RAM_END) (0x56300000..0x7e000000) so it can NEVER land in
-	 * stock-5.4 RAM that overlaps Stage-2 firmware carveouts (e.g.
-	 * 0x4d300000..0x4d900000 inside Stage-2 q6_region/wcss) or ramoops.
-	 * Within that safe window, prefer the lowest PA (< 0x60000000) to
-	 * maximize survival past stock 5.4's top-down boot allocator.
+	 * RD08_SAFE_RAM_END) (above all Stage-2 firmware carveouts). Strongly
+	 * prefer [RD08_SAFE_RAM_START, 0x60000000) first so stock 5.4's
+	 * top-down early allocator does not overwrite the trace page on
+	 * rollback; fall back to the full safe window only if low RAM is
+	 * exhausted.
 	 */
-	for (i = 0; i < 32; i++) {
-		uint64_t pa = 0;
-		void *pg = alloc_safe_page_bounded(RD08_SAFE_RAM_START, RD08_SAFE_RAM_END,
-		                                   avoid_start, avoid_end, &pa);
-		if (!pg)
-			break;
-		if (!best_pg || pa < best_pa) {
-			if (best_pg) {
-				*(void **)best_pg = extra_list;
-				extra_list = best_pg;
+	best_pg = alloc_safe_page_bounded(RD08_SAFE_RAM_START,
+	                                  0x60000000ULL,
+	                                  avoid_start, avoid_end, &best_pa);
+	if (!best_pg) {
+		for (i = 0; i < 32; i++) {
+			uint64_t pa = 0;
+			void *pg = alloc_safe_page_bounded(RD08_SAFE_RAM_START,
+			                                   RD08_SAFE_RAM_END,
+			                                   avoid_start, avoid_end, &pa);
+			if (!pg)
+				break;
+			if (!best_pg || pa < best_pa) {
+				if (best_pg) {
+					*(void **)best_pg = extra_list;
+					extra_list = best_pg;
+				}
+				best_pg = pg;
+				best_pa = pa;
+			} else {
+				*(void **)pg = extra_list;
+				extra_list = pg;
 			}
-			best_pg = pg;
-			best_pa = pa;
-		} else {
-			*(void **)pg = extra_list;
-			extra_list = pg;
 		}
-		if (best_pa < 0x60000000ULL)
-			break;
-	}
-	while (extra_list) {
-		void *next = *(void **)extra_list;
-		free_pages((unsigned long)(uintptr_t)extra_list, 0);
-		extra_list = next;
+		while (extra_list) {
+			void *next = *(void **)extra_list;
+			free_pages((unsigned long)(uintptr_t)extra_list, 0);
+			extra_list = next;
+		}
 	}
 	if (!best_pg)
 		return -ENOMEM;
@@ -481,7 +487,7 @@ static int stage_segment(const struct rd08_kexec_segment *seg)
 	return 0;
 }
 
-static void *map_kpss_watchdog(void)
+static void *map_mmio_page(uint64_t phys_addr)
 {
 	typedef void *(*ioremap_fn)(uint64_t phys_addr, size_t size, uint64_t prot);
 	/* PROT_DEVICE_nGnRE = PTE_TYPE_PAGE(3) | MT_DEVICE_nGnRE(1<<2) | SH(3<<8) | AF(1<<10) | WRITE(1<<51) | PXN(1<<53) | UXN(1<<54) */
@@ -492,14 +498,34 @@ static void *map_kpss_watchdog(void)
 	if (!g_kexec.syms.__ioremap)
 		return NULL;
 
-	return ((ioremap_fn)(uintptr_t)g_kexec.syms.__ioremap)(RD08_WDT_PHYS_BASE, PAGE_SIZE, prot_dev_ngnre);
+	return ((ioremap_fn)(uintptr_t)g_kexec.syms.__ioremap)(phys_addr, PAGE_SIZE, prot_dev_ngnre);
+}
+
+static void unmap_mmio_page(void *base)
+{
+	if (base && g_kexec.syms.iounmap)
+		((void (*)(void *))(uintptr_t)g_kexec.syms.iounmap)(base);
+}
+
+static void *map_kpss_watchdog(void)
+{
+	return map_mmio_page(RD08_WDT_PHYS_BASE);
 }
 
 static void unmap_kpss_watchdog(void *wdt_base)
 {
-	if (wdt_base && g_kexec.syms.iounmap)
-		((void (*)(void *))(uintptr_t)g_kexec.syms.iounmap)(wdt_base);
+	unmap_mmio_page(wdt_base);
 }
+
+/*
+ * IPQ5332 EDMA global control page (0x3ab00000, verified from stock
+ * qca-nss-dp.ko edma_hw_configure / edma_cleanup and /proc/iomem):
+ *   +0x00: EDMA_REG_PORT_CTRL / VERSION
+ *   +0x04: EDMA_REG_MAS_CTRL (0x3 = enabled, 0x0 = global master disable)
+ */
+#define RD08_EDMA_PHYS_BASE   0x3ab00000ULL
+#define RD08_EDMA_REG_VER     0x00U
+#define RD08_EDMA_REG_MAS     0x04U
 
 static void read_kpss_watchdog_regs(void *wdt_base, uint32_t *en, uint32_t *sts, uint32_t *bark, uint32_t *bite)
 {
@@ -643,7 +669,7 @@ static void rd08_dcache_clean_inval_all_setway(void)
 static long handle_exec(void)
 {
 	uint64_t mpidr, tramp_size;
-	void *tramp_va = NULL, *pgd_va = NULL, *pmd_va = NULL, *wdt_base = NULL;
+	void *tramp_va = NULL, *pgd_va = NULL, *pmd_va = NULL, *wdt_base = NULL, *edma_base = NULL;
 	uint64_t tramp_pa = 0, pgd_pa = 0, pmd_pa = 0;
 	uint64_t *pgd, *pmd;
 	uint64_t pgd_idx, pmd_idx, sect_base, sect_attr;
@@ -783,7 +809,14 @@ static long handle_exec(void)
 	if (tramp_size == 0 || tramp_size > PAGE_SIZE)
 		return -EINVAL;
 
-	tramp_va = alloc_safe_page(g_kexec.min_dst_pa, g_kexec.max_dst_pa, &tramp_pa);
+	/*
+	 * Place tramp_pa inside a 2 MiB-aligned safe RAM window (>= 0x57200000,
+	 * < 0x7e000000) so the 2 MiB idmap block descriptor can NEVER straddle
+	 * any non-2MiB-aligned TZ/firmware carveout (e.g. tzapp@0x49b00000 or
+	 * rsvd1/rsvd2@0x56200000).
+	 */
+	tramp_va = alloc_safe_page_bounded(0x57200000ULL, RD08_SAFE_RAM_END,
+	                                   g_kexec.min_dst_pa, g_kexec.max_dst_pa, &tramp_pa);
 	pgd_va = alloc_safe_page(g_kexec.min_dst_pa, g_kexec.max_dst_pa, &pgd_pa);
 	pmd_va = alloc_safe_page(g_kexec.min_dst_pa, g_kexec.max_dst_pa, &pmd_pa);
 	if (!tramp_va || !pgd_va || !pmd_va) {
@@ -833,6 +866,17 @@ static long handle_exec(void)
 			       (unsigned long long)g_kexec.syms.__ioremap);
 		}
 
+		edma_base = map_mmio_page(RD08_EDMA_PHYS_BASE);
+		if (edma_base) {
+			uint32_t ver = *(volatile uint32_t *)((uint8_t *)edma_base + RD08_EDMA_REG_VER);
+			uint32_t mas = *(volatile uint32_t *)((uint8_t *)edma_base + RD08_EDMA_REG_MAS);
+			printk(KERN_INFO "rd08_kexec: dry-run EDMA regs base=%p VER=0x%x MAS_CTRL=0x%x\n",
+			       edma_base, ver, mas);
+			unmap_mmio_page(edma_base);
+		} else {
+			printk(KERN_WARNING "rd08_kexec: dry-run EDMA ioremap failed\n");
+		}
+
 		printk(KERN_INFO "rd08_kexec: dry-run cpu_online_mask=0x%lx kexec_in_progress=0x%llx owned_trace_pa=0x%llx\n",
 		       (unsigned long)__cpu_online_mask,
 		       (unsigned long long)g_sym_kexec_in_progress,
@@ -873,6 +917,7 @@ static long handle_exec(void)
 			free_pages((unsigned long)(uintptr_t)pmd_va, 0);
 			return -EIO;
 		}
+		edma_base = map_mmio_page(RD08_EDMA_PHYS_BASE);
 	}
 
 	/* Use the module-owned flight-recorder page (never write unowned stock RAM) */
@@ -927,6 +972,17 @@ static long handle_exec(void)
 	if (g_kexec.syms.gic_cpu_if_down)
 		((void (*)(int))(uintptr_t)g_kexec.syms.gic_cpu_if_down)(0);
 
+	/*
+	 * Disable IPQ5332 EDMA master DMA (EDMA_REG_MAS_CTRL = 0 at 0x3ab00004)
+	 * while MMU is still on and NSS EDMA clocks are verified active, matching
+	 * stock qca-nss-dp.ko edma_cleanup(). Prevents pre-posted stock RXFILL
+	 * sk_buff rings from DMA-overwriting the 6.18 Image/initramfs window.
+	 */
+	if (edma_base) {
+		*(volatile uint32_t *)((uint8_t *)edma_base + RD08_EDMA_REG_MAS) = 0U;
+		dsb_sy();
+	}
+
 	/* Flush all staged buffers, tables, idmap, and trampoline to PoC */
 	for (n = g_kexec.payload_pages; n; n = n->next)
 		inline_flush_dcache_range(n->va, PAGE_SIZE);
@@ -976,7 +1032,8 @@ static int handle_read_diag(const struct rd08_kexec_read_diag *req)
 	uint64_t end, off, probe_pa, lin_off;
 	void *probe;
 	const uint64_t max_len = RD08_RAMOOPS_SIZE + RD08_TRACE_SIZE;
-	const uint64_t diag_hi_end = RD08_TRACE_PHYS_ADDR + RD08_TRACE_SIZE;
+	const uint64_t ramoops_end = RD08_RAMOOPS_ADDR + RD08_RAMOOPS_SIZE;
+	const uint64_t legacy_trace_end = RD08_TRACE_PHYS_ADDR + RD08_TRACE_SIZE;
 
 	if (!req || req->size == 0 || req->size > max_len || !req->user_buf)
 		return -EINVAL;
@@ -986,7 +1043,8 @@ static int handle_read_diag(const struct rd08_kexec_read_diag *req)
 	int single_ram_page = (req->size <= PAGE_SIZE &&
 	                       req->phys_addr >= RD08_RAM_BASE && end <= RD08_RAM_END &&
 	                       ((req->phys_addr & ~(PAGE_SIZE - 1ULL)) == ((end - 1ULL) & ~(PAGE_SIZE - 1ULL))));
-	if (!((req->phys_addr >= RD08_RAMOOPS_ADDR && end <= diag_hi_end) ||
+	if (!((req->phys_addr >= RD08_RAMOOPS_ADDR && end <= ramoops_end) ||
+	      (req->phys_addr >= RD08_TRACE_PHYS_ADDR && end <= legacy_trace_end) ||
 	      single_ram_page))
 		return -EINVAL;
 

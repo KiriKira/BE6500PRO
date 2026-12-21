@@ -20,16 +20,20 @@ typedef signed long long int64_t;
  *   0x49b00000 - 0x562fffff (MUST NEVER BE TOUCHED)
  * Continuous safe System RAM window:
  *   0x56300000 - 0x7f6fffff
- * We carve out:
- *   0x7e000000 - 0x7e0fffff (1 MiB): pstore/ramoops console & panic ring buffer
- *   0x7e100000 - 0x7e100fff (4 KiB): kexec Flight Recorder (trace across warm reboot)
+ * We place pstore/ramoops at 0x41000000 - 0x410fffff (1 MiB, very low RAM
+ * right above stock 5.4 kernel code/data at 0x40080000..0x40c95fff) because
+ * stock 5.4 mi_docker + sing-box consume ~658 MiB top-down and overwrite
+ * 0x57000000..0x7e000000 on rollback, whereas 0x41000000..0x410fffff (~880 MiB
+ * from top) was empirically verified 0/1024 untouched even 15 min after boot.
+ *   0x41000000 - 0x410fffff (1 MiB): pstore/ramoops console & panic ring buffer
+ *   0x7e100000 - 0x7e100fff (4 KiB): legacy kexec Flight Recorder (kept read-only)
  * and stop kernel/dtb/initrd placement below 0x7e000000 to avoid upper firmware
  * reservations (0x7e4f4000+).
  */
 #define RD08_SAFE_RAM_START       0x56300000ULL
 #define RD08_SAFE_RAM_END         0x7e000000ULL
 
-#define RD08_RAMOOPS_ADDR         0x7e000000ULL
+#define RD08_RAMOOPS_ADDR         0x41000000ULL
 #define RD08_RAMOOPS_SIZE         0x00100000ULL
 
 #define RD08_TRACE_PHYS_ADDR      0x7e100000ULL

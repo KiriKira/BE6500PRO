@@ -37,9 +37,16 @@ rd08_arm64_trampoline_start:
 	lsl	x23, x23, x9		/* x23 = dcache_linesize */
 	sub	x24, x23, #1		/* x24 = dcache_linemask */
 
-	/* Disable MMU (bit 0), D-cache (bit 2), and I-cache (bit 12) */
+	/*
+	 * Disable MMU (bit 0) and D-cache (bit 2), keeping I-cache (bit 12) ON
+	 * during the ~41 MiB copy loop so instruction fetches stay in L1I instead
+	 * of hitting uncached DDR on every instruction. Per ARMv8-A ARM (D5.2.8),
+	 * instruction fetches with M=0, I=1 are Normal cacheable; we disable and
+	 * invalidate I-cache right before branching to entry_pa so Linux 6.18
+	 * still receives the exact booting.rst state (M=0, C=0, I=0).
+	 */
 	mrs	x9, sctlr_el1
-	mov	x10, #((1 << 0) | (1 << 2) | (1 << 12))
+	mov	x10, #((1 << 0) | (1 << 2))
 	bic	x9, x9, x10
 	msr	sctlr_el1, x9
 	dsb	sy
@@ -115,10 +122,20 @@ rd08_arm64_trampoline_start:
 	dsb	sy
 	isb
 
+	/*
+	 * Pet KPSS hardware WDT (PA 0x0b017000 + RST 0x04 = 1) right before the
+	 * 41 MiB copy so device_shutdown() + cache-flush latency never eats into
+	 * the 29.3 s hardware rollback countdown. Does NOT disable the WDT.
+	 */
+	movz	x9, #0x7004
+	movk	x9, #0x0b01, lsl #16
+	mov	w10, #1
+	str	w10, [x9]
+	dsb	sy
+
 	cbz	x20, .Ltable_loop
 	mov	w9, #7			/* RD08_STAGE_TRAMP_MMU_OFF */
 	str	w9, [x20, #0x04]
-	dc	ivac, x20
 	dsb	sy
 
 .Ltable_loop:
@@ -133,27 +150,31 @@ rd08_arm64_trampoline_start:
 
 .Lcopy_entry:
 	add	x25, x25, x11		/* track cumulative bytes copied */
-	mov	x12, x10		/* save dst_pa start for post-copy inval */
-	add	x13, x10, x11		/* dst_pa end */
 
 	/*
-	 * PRE-COPY invalidate of [dst_pa, dst_pa+len): drop any stale (possibly
-	 * dirty) cache lines left by Stage-1 over this physical range BEFORE we
-	 * write the new kernel. With caches disabled our stores go straight to
-	 * DRAM; without this, a stale dirty line evicted (or cleaned by the
-	 * post-copy maintenance) would overwrite the freshly copied bytes.
-	 * `dc ivac` only; even if a hypervisor upgrades IVAC->CIVAC, the clean
-	 * happens here (before the copy), so the copy still wins.
+	 * With M=0, C=0 all data accesses are Device-nGnRnE (must be naturally
+	 * aligned) and bypass the already-emptied L1D/L2 caches completely.
+	 * Unroll 64 bytes/iter via LDP/STP for aligned page copies so 41 MiB
+	 * finishes in ~1 s instead of >20 s.
 	 */
-	bic	x16, x10, x24		/* x16 = dst start, aligned down to line */
-.Linv_pre_line:
-	dc	ivac, x16
-	add	x16, x16, x23
-	cmp	x16, x13
-	b.lo	.Linv_pre_line
-	dsb	sy
+	orr	x14, x9, x10
+	tst	x14, #7
+	b.ne	.Lcopy_byte_check
 
-	/* 8-byte copy loop */
+.Lcopy_64:
+	cmp	x11, #64
+	b.lo	.Lcopy_qword
+	ldp	x0, x1, [x9], #16
+	ldp	x2, x3, [x9], #16
+	ldp	x4, x5, [x9], #16
+	ldp	x6, x7, [x9], #16
+	stp	x0, x1, [x10], #16
+	stp	x2, x3, [x10], #16
+	stp	x4, x5, [x10], #16
+	stp	x6, x7, [x10], #16
+	sub	x11, x11, #64
+	b	.Lcopy_64
+
 .Lcopy_qword:
 	cmp	x11, #8
 	b.lo	.Lcopy_byte_check
@@ -163,36 +184,19 @@ rd08_arm64_trampoline_start:
 	b	.Lcopy_qword
 
 .Lcopy_byte_check:
-	cbz	x11, .Lflush_dst
+	cbz	x11, .Lcopy_next
 .Lcopy_byte:
 	ldrb	w14, [x9], #1
 	strb	w14, [x10], #1
 	subs	x11, x11, #1
 	b.ne	.Lcopy_byte
 
-.Lflush_dst:
-	/*
-	 * POST-COPY invalidate of the same range so no line (e.g. speculatively
-	 * fetched) shadows DRAM once the new kernel enables caches. INVALIDATE
-	 * ONLY (dc ivac, never civac): we must never clean/write-back over the
-	 * freshly copied kernel. After the pre-copy invalidate and a caches-off
-	 * (non-cacheable) copy there are no dirty lines to lose here.
-	 */
-	bic	x12, x12, x24
-.Lflush_line:
-	dc	ivac, x12
-	add	x12, x12, x23
-	cmp	x12, x13
-	b.lo	.Lflush_line
-
+.Lcopy_next:
 	add	x19, x19, #24
 	b	.Ltable_loop
 
 .Lcopy_done:
 	dsb	sy
-	ic	iallu
-	dsb	sy
-	isb
 
 	cbz	x20, .Ldo_boot
 	str	x25, [x20, #0x40]	/* bytes_copied */
@@ -207,16 +211,50 @@ rd08_arm64_trampoline_start:
 	dsb	sy
 	mov	w9, #9			/* RD08_STAGE_TRAMP_JUMPING */
 	str	w9, [x20, #0x04]
-	mov	x14, x20
-	add	x15, x20, #0x60
-.Lflush_trace:
-	dc	ivac, x14
-	add	x14, x14, x23
-	cmp	x14, x15
-	b.lo	.Lflush_trace
 	dsb	sy
 
 .Ldo_boot:
+	/*
+	 * Mask and clear all 53 IPQ5332 TLMM GPIO interrupts (base 0x01000000,
+	 * stride 0x1000, INTR_CFG=+0x08, INTR_STATUS=+0x0c) before entering
+	 * Linux 6.18. Stock 5.4 qca-ssdk leaves GPIO 23 (QCA8386 link-intr-gpio)
+	 * level-armed; when 6.18 ipq4019-mdio resets QCA8386 via GPIO 45,
+	 * GPIO 23 storms TLMM summary IRQ 14 (~2M bad_chained_irq/s) and
+	 * wedges CPU0 before userspace can start.
+	 */
+	movz	x9, #0x0000
+	movk	x9, #0x0100, lsl #16	/* 0x01000000: IPQ5332 TLMM base */
+	mov	w10, #53		/* gpio0..gpio52 (0x35 pins) */
+.Ltlmm_clear:
+	str	wzr, [x9, #0x08]	/* INTR_CFG = 0 (disable + clear raw_en) */
+	str	wzr, [x9, #0x0c]	/* INTR_STATUS = 0 (clear latched status) */
+	add	x9, x9, #0x1000
+	subs	w10, w10, #1
+	b.ne	.Ltlmm_clear
+	dsb	sy
+
+	/*
+	 * Pet KPSS WDT (0x0b017004 = 1) once more right before jumping so Linux
+	 * 6.18 gets a full fresh 29.3 s budget to decompress initramfs and probe
+	 * qcom-wdt, while keeping the HW rollback net armed.
+	 */
+	movz	x9, #0x7004
+	movk	x9, #0x0b01, lsl #16
+	mov	w10, #1
+	str	w10, [x9]
+	dsb	sy
+
+	/* Disable I-cache (SCTLR_EL1.I = 0) and invalidate L1I before entry */
+	mrs	x9, sctlr_el1
+	mov	x10, #(1 << 12)
+	bic	x9, x9, x10
+	msr	sctlr_el1, x9
+	dsb	sy
+	isb
+	ic	iallu
+	dsb	sy
+	isb
+
 	/* Enter new ARM64 Linux kernel per booting.rst: x0 = dtb_pa, x1..x3 = 0 */
 	mov	x0, x22
 	mov	x1, xzr

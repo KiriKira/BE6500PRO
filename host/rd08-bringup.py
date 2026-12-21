@@ -905,7 +905,8 @@ def cmd_boot_once(args: argparse.Namespace) -> int:
     print("==> Waiting 12s for kexec handoff & early init...")
     time.sleep(12)
 
-    deadline = time.monotonic() + float(args.timeout)
+    start_mono = time.monotonic()
+    deadline = start_mono + float(args.timeout)
     while time.monotonic() < deadline:
         try:
             bid = remote_boot_id(args)
@@ -926,7 +927,7 @@ def cmd_boot_once(args: argparse.Namespace) -> int:
                 print(str(e))
                 return 3
             except Exception:
-                time.sleep(4)
+                time.sleep(1.5)
                 continue
             if rc == 0 and "RD08_BOOT_ONCE_EXIT=" in out:
                 print("==> boot-once stopped BEFORE the jump (stock never left):")
@@ -939,10 +940,11 @@ def cmd_boot_once(args: argparse.Namespace) -> int:
                 print(str(e))
                 return 3
             except Exception:
-                time.sleep(4)
+                time.sleep(1.5)
                 continue
             rel = out.strip() if rc == 0 else ""
-            print(f"==> Router is on a new boot ({bid}): kernel={rel or '?'}")
+            elapsed = int(time.monotonic() - start_mono)
+            print(f"==> Router is on a new boot ({bid}) [+{elapsed}s]: kernel={rel or '?'}")
             if rel.startswith("6.18"):
                 print("==> Linux 6.18 OpenWrt SSH is ONLINE! Running functional acceptance gate (verify-618)...")
                 try:
@@ -987,7 +989,7 @@ def cmd_boot_once(args: argparse.Namespace) -> int:
                 if drc != 0:
                     print(f"==> WARN: remote dump-log exited rc={drc}; post-mortem log collection failed.", file=sys.stderr)
                 return 1
-        time.sleep(4)
+        time.sleep(1.5)
 
     raise SystemExit(f"ERROR: Timed out after {args.timeout}s waiting for router {args.host} SSH.")
 
@@ -995,7 +997,7 @@ def cmd_boot_once(args: argparse.Namespace) -> int:
 def remote_boot_id(args: argparse.Namespace) -> Optional[str]:
     """Kernel boot_id: changes on every boot, unlike `uname -r` (same on a stock reboot)."""
     try:
-        rc, out, _ = run_remote(args, "cat /proc/sys/kernel/random/boot_id", timeout=8.0)
+        rc, out, _ = run_remote(args, "cat /proc/sys/kernel/random/boot_id", timeout=3.0)
     except HostKeyError:
         raise
     except Exception:

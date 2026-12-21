@@ -59,10 +59,13 @@
 			no-map;
 		};
 
-		/* Persistent RAM console/panic ring buffer readable after WDT rollback */
-		ramoops@7e000000 {
+		/* Persistent RAM console/panic ring buffer readable after rollback
+		 * (placed in very low RAM 0x41000000, ~880 MiB below top-of-RAM,
+		 * empirically verified untouched even after stock 5.4 mi_docker +
+		 * sing-box fill 658 MiB of high RAM). */
+		ramoops@41000000 {
 			compatible = "ramoops";
-			reg = <0x0 0x7e000000 0x0 0x00100000>;
+			reg = <0x0 0x41000000 0x0 0x00100000>;
 			record-size = <0x20000>;
 			console-size = <0x40000>;
 			pmsg-size = <0x20000>;
@@ -177,10 +180,24 @@
 		nand-bus-width = <8>;
 
 		partitions {
-			compatible = "qcom,smem-part";
+			/* Use fixed-partitions with exact stock RD08 /proc/mtd offsets so
+			 * MTD registration does not depend on qcom_smem early probe order
+			 * (qcom,smem-part silently returns -EPROBE_DEFER if SMEM is not ready).
+			 * All stock firmware/bootloader/rootfs/ART partitions are read-only;
+			 * only "other" (mtd28) is writable for isolated /mnt/other_vol/openwrt. */
+			compatible = "fixed-partitions";
+			#address-cells = <1>;
+			#size-cells = <1>;
 
-			partition-0-art {
+			partition@0 {
+				label = "0:boot";
+				reg = <0x00000000 0x01280000>;
+				read-only;
+			};
+
+			partition-0-art@1280000 {
 				label = "0:art";
+				reg = <0x01280000 0x00200000>;
 				read-only;
 
 				nvmem-layout {
@@ -206,6 +223,23 @@
 						#nvmem-cell-cells = <1>;
 					};
 				};
+			};
+
+			partition@1540000 {
+				label = "rootfs";
+				reg = <0x01540000 0x02d00000>;
+				read-only;
+			};
+
+			partition@4240000 {
+				label = "rootfs_1";
+				reg = <0x04240000 0x02d00000>;
+				read-only;
+			};
+
+			partition@10800000 {
+				label = "other";
+				reg = <0x10800000 0x0f800000>;
 			};
 		};
 	};

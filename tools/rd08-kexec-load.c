@@ -198,7 +198,7 @@ static const struct req_reserved g_required_reserved[] = {
 	{ "mlo_global",     0x4db00000ULL, 0x01100000ULL, 1 },
 	{ "qcn9224_pcie1",  0x51e00000ULL, 0x03200000ULL, 1 }, /* 50 MiB active QCN9224 on pcie1 */
 	{ "rsvd_vendor",    0x56200000ULL, 0x00100000ULL, 1 },
-	{ "ramoops",        0x7e000000ULL, 0x00100000ULL, 1 },
+	{ "ramoops",        RD08_RAMOOPS_ADDR, RD08_RAMOOPS_SIZE, 1 },
 };
 
 static size_t merge_spans(uint64_t *rs, uint64_t *rsz, size_t nr, uint64_t *ms, uint64_t *me)

@@ -26,9 +26,9 @@ net.ipv4.ip_forward=1
 net.ipv6.conf.all.forwarding=1
 EOF
 
-# 4. Ensure /sys/fs/bpf mount helper in rc.local
+# 4. Ensure /sys/fs/bpf mount helper in rc.local (no BusyBox mountpoint applet)
 if ! grep -q '/sys/fs/bpf' /etc/rc.local 2>/dev/null; then
-	sed -i '/^exit 0/i mountpoint -q /sys/fs/bpf || mount -t bpf bpf /sys/fs/bpf' /etc/rc.local 2>/dev/null || true
+	sed -i '/^exit 0/i awk '\''$2 == "/sys/fs/bpf" { f=1 } END { exit !f }'\'' /proc/mounts || mount -t bpf bpf /sys/fs/bpf' /etc/rc.local 2>/dev/null || true
 fi
 
 # 5. Disable hardware flow offload in procd/firewall if present and ensure healthcheck enabled

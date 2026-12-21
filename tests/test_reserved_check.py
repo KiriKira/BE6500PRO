@@ -31,7 +31,7 @@ FULL_RESERVED = [
     ("mlo_global_mem_0@4db00000", 0x4DB00000, 0x01100000),
     ("qcn9224_pcie1@51e00000", 0x51E00000, 0x03200000),
     ("rsvd_vendor@56200000", 0x56200000, 0x00100000),
-    ("ramoops@7e000000", 0x7E000000, 0x00100000),
+    ("ramoops@41000000", 0x41000000, 0x00100000),
 ]
 
 
@@ -216,12 +216,12 @@ def main():
     run_check(loader, build_dtb(ok), expect_ok=True)
 
     # PR3-r2 P2 #2: trace PA inside stock RAM that overlaps Stage-2 wcss/q6_region
-    # (0x4d400000 in [0x4a900000..0x4d900000)) must be rejected; safe PA 0x57000000 accepted.
-    run_check(loader, build_dtb(FULL_RESERVED), expect_ok=True, extra_args=["--check-trace-pa", "0x57000000"])
+    # (0x4d400000 in [0x4a900000..0x4d900000)) must be rejected; safe PA 0x57400000 accepted.
+    run_check(loader, build_dtb(FULL_RESERVED), expect_ok=True, extra_args=["--check-trace-pa", "0x57400000"])
     run_check(loader, build_dtb(FULL_RESERVED), expect_ok=False, extra_args=["--check-trace-pa", "0x4d400000"])
-    # Even inside [0x56300000..0x7e000000), a Stage-2 DTB reserved-memory node at 0x57000000 must reject it.
-    extra_rsv = FULL_RESERVED + [("extra_fw@57000000", 0x57000000, 0x00010000, None, {"no-map": False, "reusable": True})]
-    r = run_check(loader, build_dtb(extra_rsv), expect_ok=False, extra_args=["--check-trace-pa", "0x57000000"])
+    # Even inside [0x56300000..0x7e000000), a Stage-2 DTB reserved-memory node at 0x57400000 must reject it.
+    extra_rsv = FULL_RESERVED + [("extra_fw@57400000", 0x57400000, 0x00010000, None, {"no-map": False, "reusable": True})]
+    r = run_check(loader, build_dtb(extra_rsv), expect_ok=False, extra_args=["--check-trace-pa", "0x57400000"])
     if "overlaps stage-2 DTB reserved region" not in r.stderr:
         print("FAIL: expected stage-2 DTB trace conflict error\nSTDERR:%s" % r.stderr)
         sys.exit(1)

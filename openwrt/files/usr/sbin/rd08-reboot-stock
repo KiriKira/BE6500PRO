@@ -7,7 +7,7 @@ STATE_DIR="/mnt/other_vol/openwrt/state"
 TRIAL_FLAG="$STATE_DIR/kexec_trial"
 AUTO_DISABLED_FLAG="$STATE_DIR/auto_boot_disabled"
 
-if mountpoint -q /mnt/other_vol 2>/dev/null; then
+if awk '$2 == "/mnt/other_vol" { found=1 } END { exit !found }' /proc/mounts 2>/dev/null; then
 	mkdir -p "$STATE_DIR"
 	TS="$(date +%s)"
 	echo "manual-return-to-stock $TS" > "$TRIAL_FLAG"

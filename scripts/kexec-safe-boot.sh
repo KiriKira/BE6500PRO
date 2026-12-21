@@ -18,7 +18,9 @@ GRACE_SEC="${GRACE_SEC:-20}"
 # Userspace dead-man: if the script wedges (a quiesce command sleeps, or we are
 # signalled) the HW WDT can still be kept alive by the stock kernel's watchdog
 # worker. This independent process forces a reboot-to-stock regardless.
-DEADMAN_SEC="${DEADMAN_SEC:-45}"
+# Default 120s leaves headroom for serial rproc_shutdown() waits inside stock
+# `wifi unload` while still guaranteeing automatic recovery to stock 5.4.
+DEADMAN_SEC="${DEADMAN_SEC:-120}"
 DEADMAN_PID=""
 DEADMAN_T0=""
 GPIO_DEBUG_FILE="${GPIO_DEBUG_FILE:-/sys/kernel/debug/gpio}"
@@ -45,11 +47,14 @@ uptime_s() {
 
 log() {
 	# Uptime stamps make the quiesce/EXEC timing (vs the dead-man budget)
-	# measurable from last_boot.log after a rollback.
+	# measurable from last_boot.log after a rollback. Once QUIESCED=1, sync
+	# every line to UBIFS so even an instant kernel oops (panic_on_oops=1,
+	# panic=3) preserves the exact last command that ran.
 	local msg="[rd08-kexec +$(uptime_s)s] $*"
 	echo "$msg"
 	if [ -d "$STATE_DIR" ]; then
 		echo "$msg" >> "$LAST_BOOT_LOG" 2>/dev/null || true
+		[ "$QUIESCED" = "1" ] && sync 2>/dev/null || true
 	fi
 }
 
@@ -124,11 +129,13 @@ on_exit_check() {
 # without device_shutdown(). `reboot -f -n` is the fallback; plain
 # `reboot -f` would sync() again (BusyBox skips that only with -n).
 start_deadman() {
+	local deadman_cmd
 	[ "$DEADMAN_SEC" -gt 0 ] 2>/dev/null || return 0
+	deadman_cmd="sleep $DEADMAN_SEC; ( echo '=== DEADMAN FIRED ==='; echo w > /proc/sysrq-trigger 2>/dev/null || true; sleep 1; echo '--- ps ---'; ps 2>/dev/null; echo '--- lsmod ---'; lsmod 2>/dev/null; echo '--- dmesg tail ---'; dmesg 2>/dev/null | tail -n 120 ) >> '$LAST_BOOT_LOG' 2>/dev/null & sleep 3; sync & sleep 5; echo b > /proc/sysrq-trigger 2>/dev/null; sleep 2; reboot -f -n"
 	if command -v setsid >/dev/null 2>&1; then
-		setsid sh -c "sleep $DEADMAN_SEC; sync & sleep 5; echo b > /proc/sysrq-trigger 2>/dev/null; sleep 2; reboot -f -n" </dev/null >/dev/null 2>&1 &
+		setsid sh -c "$deadman_cmd" </dev/null >/dev/null 2>&1 &
 	else
-		( sleep "$DEADMAN_SEC"; sync & sleep 5; echo b > /proc/sysrq-trigger 2>/dev/null; sleep 2; reboot -f -n ) </dev/null >/dev/null 2>&1 &
+		( sh -c "$deadman_cmd" ) </dev/null >/dev/null 2>&1 &
 	fi
 	DEADMAN_PID="$!"
 	DEADMAN_T0="$(uptime_s)"
@@ -225,7 +232,7 @@ cmd_test_persist() {
 		return 1
 	fi
 
-	log "Kernel-assisted diagnostic RAM readback verified (0x7e000000 ramoops + 0x7e100000 legacy trace via /dev/rd08_kexec; live RAM untouched)."
+	log "Kernel-assisted diagnostic RAM readback verified (0x41000000 ramoops + 0x7e100000 legacy trace via /dev/rd08_kexec; live RAM untouched)."
 }
 
 prepare_kernel_image() {
@@ -454,6 +461,7 @@ rmmod_list() {
 	local mod
 	for mod in "$@"; do
 		if lsmod 2>/dev/null | grep -q "^$mod "; then
+			log "rmmod $mod: starting..."
 			if rmmod "$mod" 2>/dev/null; then
 				log "rmmod $mod: ok"
 			else
@@ -463,94 +471,115 @@ rmmod_list() {
 	done
 }
 
+log_remoteproc_states() {
+	local tag="$1" rp rp_name rp_state
+	for rp in /sys/class/remoteproc/remoteproc*; do
+		[ -e "$rp/state" ] || continue
+		rp_name="$(cat "$rp/name" 2>/dev/null || echo '?')"
+		rp_state="$(cat "$rp/state" 2>/dev/null || echo '?')"
+		log "$tag: $(basename "$rp") name=$rp_name state=$rp_state"
+	done
+}
+
 quiesce_stock_services() {
-	log "Quiescing stock proxy, wifi, and NSS/PPE modules..."
+	log "Quiescing stock proxy, Bluetooth UART DMA, wifi, and NSS/PPE modules..."
 	[ -x /etc/init.d/mi-singbox ] && /etc/init.d/mi-singbox stop 2>/dev/null || true
 	[ -x /etc/init.d/docker ] && /etc/init.d/docker stop 2>/dev/null || true
-	wifi down 2>/dev/null || true
-	killall cnssdaemon 2>/dev/null || true
+	[ -x /etc/init.d/miwifi-roam ] && /etc/init.d/miwifi-roam stop 2>/dev/null || true
+	# Stop Xiaomi Bluetooth Mesh gateway (miio_bt holds /dev/ttyMSM1 open,
+	# driving 7884000.dma BLSP BAM RX DMA at ~30 transfers/s into System RAM;
+	# neither msm_serial nor bam_dma has a platform_driver->shutdown(), and
+	# closing /dev/ttyMSM1 invokes msm_shutdown() -> bam_dma_terminate_all()).
+	[ -x /etc/init.d/miio_bt ] && /etc/init.d/miio_bt stop 2>/dev/null || true
+	[ -x /etc/init.d/miio_client ] && /etc/init.d/miio_client stop 2>/dev/null || true
+	[ -x /etc/init.d/nfc ] && /etc/init.d/nfc stop 2>/dev/null || true
+	killall miwifi-discovery cab_meshd miio_bt bt_service miio_client miotcentralctld 2>/dev/null || true
 	sleep 1
-
-	# Send PPPoE PADT so the ISP tears the session down now, instead of the
-	# 6.18 side having to time out a stale session on first dial.
-	ifdown wan 2>/dev/null || true
-
-	# Bring down network interfaces cleanly before module teardown
-	for iface in br-lan br-miot eth0 eth1 wifi0 wifi1; do
-		ip link set "$iface" down 2>/dev/null || true
-	done
-
-	# Order matters (verified against live stock 5.4.213 lsmod dependency graph,
-	# docs/REVIEW2_FOLLOWUP_EVIDENCE.md §4). Unload Wi-Fi leaf holders FIRST
-	# (monitor, smart_antenna, telemetry_agent, ath_pktlog hold wifi_3_0/qca_ol/
-	# umac/qdf) so host drivers shut firmware down cleanly before remoteproc stop.
-	if [ "$SKIP_RMMOD" = "1" ]; then
-		log "Skipping NSS/Wi-Fi rmmod (--no-rmmod active)."
-	else
-		rmmod_list ecm_wifi_plugin ecm emesh_sp qca_mcs qca_nss_sfe \
-			monitor smart_antenna telemetry_agent ath_pktlog \
-			wifi_3_0 qca_ol qca_spectral umac qdf ipq_cnss2
-	fi
-
-	# Quiesce the QCN9224 PCIe radio (0001:01:00.0, 0x17cb:0x1109, class 0x028000,
-	# driver cnss_pci). Stock firmware has no `lspci`, so enumerate sysfs directly,
-	# unbind the PCI driver if still bound, then remove the endpoint so it cannot
-	# DMA into soon-to-be-reused RAM. 6.18 re-enumerates and PERST-resets it.
-	for dev in /sys/bus/pci/devices/*; do
-		[ -d "$dev" ] || continue
-		dev_id="$(basename "$dev")"
-		dev_ven="$(cat "$dev/vendor" 2>/dev/null || echo '?')"
-		dev_pid="$(cat "$dev/device" 2>/dev/null || echo '?')"
-		dev_cls="$(cat "$dev/class" 2>/dev/null || echo '?')"
-		log "PCIe device $dev_id vendor=$dev_ven device=$dev_pid class=$dev_cls"
-		case "$dev_cls|$dev_ven:$dev_pid" in
-			0x0280*|*"|0x17cb:0x1109")
-				if [ -e "$dev/driver/unbind" ]; then
-					log "unbinding PCIe wifi endpoint $dev_id"
-					echo "$dev_id" > "$dev/driver/unbind" 2>/dev/null || true
-				fi
-				if [ -e "$dev/remove" ]; then
-					log "removing PCIe wifi endpoint $dev_id"
-					echo 1 > "$dev/remove" 2>/dev/null || true
-				fi
+	local tty1_holders="" f t p
+	for f in /proc/[0-9]*/fd/*; do
+		t="$(readlink "$f" 2>/dev/null || true)"
+		case "$t" in
+			*ttyMSM1*)
+				p="${f#/proc/}"
+				p="${p%%/*}"
+				kill -9 "$p" 2>/dev/null || true
+				tty1_holders="$tty1_holders $p"
 				;;
 		esac
 	done
-
-	# Then stop whatever remoteproc is still running so the TEE puts it back
-	# OFFLINE and 6.18's ath12k PAS-loads from a known state: user PDs first,
-	# then the PCIe radio, the root Q6 PD LAST (a user PD must not outlive it).
-	# Stock names (docs/REVIEW_FIXES.md): 4ab000.remoteproc_pd1 (user PD),
-	# QCN9224_PCI1 (pci), d100000.remoteproc (root Q6).
-	for pass in userpd pci root; do
-		for rp in /sys/class/remoteproc/remoteproc*; do
-			[ -e "$rp/state" ] || continue
-			rp_name="$(cat "$rp/name" 2>/dev/null || echo '?')"
-			case "$rp_name" in
-				*_pd[0-9]*|*pd[0-9]) rp_class=userpd ;;
-				*PCI*|*pci*|*QCN*|*qcn*) rp_class=pci ;;
-				*) rp_class=root ;;
-			esac
-			[ "$rp_class" = "$pass" ] || continue
-			rp_state="$(cat "$rp/state" 2>/dev/null || echo '?')"
-			[ "$rp_state" = "offline" ] && continue
-			log "remoteproc $(basename "$rp") name=$rp_name class=$rp_class state=$rp_state -> stop"
-			echo stop > "$rp/state" 2>/dev/null || true
-		done
-	done
-	sleep 1
-
-	if [ "$SKIP_RMMOD" != "1" ]; then
-		# NSS/PPE data plane last, strict leaf-first topological order from live
-		# lsmod: bridge_mgr/lag -> vlan; tunipip6/gretap/mapt/vxlanmgr -> tun;
-		# ds -> vp -> dp -> ppe -> ssdk.
-		rmmod_list qca_nss_ppe_bridge_mgr qca_nss_ppe_lag qca_nss_ppe_vlan \
-			qca_nss_ppe_pppoe_mgr qca_nss_ppe_tunipip6 qca_nss_ppe_gretap \
-			qca_nss_ppe_mapt qca_nss_ppe_vxlanmgr qca_nss_ppe_tun \
-			qca_nss_ppe_ds qca_nss_ppe_vp qca_nss_ppe_rule \
-			qca_nss_eip qca_nss_macsec qca_nss_dp qca_nss_ppe qca_ssdk
+	if [ -n "$tty1_holders" ]; then
+		log "Force-killed remaining ttyMSM1 holder PIDs:$tty1_holders"
+	else
+		log "ttyMSM1 (BT UART BAM DMA) closed cleanly (0 holders)"
 	fi
-	log "lsmod after quiesce: $(lsmod 2>/dev/null | awk 'NR>1{print $1}' | tr '\n' ' ')"
+
+	if [ "$SKIP_RMMOD" = "1" ]; then
+		log "WARNING: --no-rmmod active; skipping Wi-Fi/NSS teardown (stock device_shutdown does NOT stop Q6/CNSS/NSS)."
+		wifi down 2>/dev/null || true
+		ifdown wan 2>/dev/null || true
+		for iface in br-lan br-miot eth0 eth1 wifi0 wifi1; do
+			ip link set "$iface" down 2>/dev/null || true
+		done
+		log "lsmod after quiesce: $(lsmod 2>/dev/null | awk 'NR>1{print $1}' | tr '\n' ' ')"
+		return 0
+	fi
+
+	# Hardware-verified quiesce on RD08 stock 5.4.213 (proven via crash_logbuf
+	# + qca_ol.ko / ipq_cnss2.ko / qca-nss-dp.ko disassembly):
+	#
+	# 1) Stock `wifi down` already tears down all VAPs & PPE-DS VPs, suspends
+	#    both Wi-Fi SoCs (disables DP + target interrupts), stops ALL three
+	#    remoteprocs (`d100000.remoteproc`, `4ab000.remoteproc_pd1`,
+	#    `QCN9224_PCI1`), tears down MHI channels, calls
+	#    `cnss_power_off_device()`, and calls `cnss_pci_remove()`.
+	# 2) We MUST NOT touch Xiaomi's MLD bonding netdevs (`hostap_mld0`,
+	#    `bhap_mld0`, `bhsta_mld0`) and MUST NOT `rmmod wifi_3_0`/`qca_nss_dp`:
+	#    - `iw dev <mld> del` panics inside kernel `bond_destroy_mlo()`.
+	#    - `ip link set <*_mld0> down` emits NETDEV_DOWN -> qca_ol's netdev
+	#      notifier only guards `strncmp(name, "mld", 3)` (not `*_mld0`),
+	#      casts `struct bonding` as `osif_dev`, and panics in
+	#      `wlan_vap_get_opmode("bhsta_ml")`.
+	#    - Because those 3 MLDs stay UP (`rdev->opencount == 3`), `rmmod
+	#      wifi_3_0` blocks forever in `wiphy_unregister()`; and `wifi_3_0` +
+	#      `umac` hold `qca_nss_ppe_ds`/`qca_nss_ppe_vp` -> `qca_nss_dp`
+	#      (whose `cleanup_module` also has an `iounmap`-before-`ndo_stop` bug).
+	# 3) Bringing `eth0` and `eth1` DOWN runs `nss_dp_close()` ->
+	#    `gmac_ops->link_state(0)` + `edma_disable_interrupts()` +
+	#    `edma_cfg_{rx,tx}_napi_disable()` + `gmac_ops->close()`, silencing
+	#    both Ethernet GMACs and EDMA interrupts cleanly without `rmmod`.
+	if command -v wifi >/dev/null 2>&1; then
+		log "Running stock 'wifi down' to stop VAPs, Q6 remoteprocs, and QCN9224 PCIe..."
+		wifi down >> "$LAST_BOOT_LOG" 2>&1 || log "WARN: 'wifi down' returned non-zero"
+	fi
+	killall hostapd wpa_supplicant cnssdaemon 2>/dev/null || true
+
+	log_remoteproc_states "remoteproc after wifi down"
+	if [ -e /sys/bus/pci/devices/0001:01:00.0 ]; then
+		log "PCIe 0001:01:00.0 after wifi down: PRESENT (enable=$(cat /sys/bus/pci/devices/0001:01:00.0/enable 2>/dev/null || echo '?'))"
+	else
+		log "PCIe 0001:01:00.0 after wifi down: REMOVED (cnss_pci_remove completed)"
+	fi
+
+	# Send PPPoE PADT after Wi-Fi teardown so the ISP tears the session down cleanly.
+	log "Bringing down WAN/LAN/EDMA interfaces (GMAC close + EDMA IRQ/NAPI disable)..."
+	ifdown wan 2>/dev/null || true
+
+	# NOTE: `ip link set br-lan down` only disables bridge STP/forwarding on
+	# slave ports; it does NOT call dev_close() on slave `bhap_mld0`, so it
+	# will not trigger qca_ol's broken NETDEV_DOWN notifier.
+	for iface in pppoe-wan eth0.1 eth0.2 eth1.3 eth1.4 br-lan br-miot eth0 eth1; do
+		ip link set "$iface" down 2>/dev/null || true
+	done
+	eth0_f="$(cat /sys/class/net/eth0/flags 2>/dev/null || echo 0)"
+	eth1_f="$(cat /sys/class/net/eth1/flags 2>/dev/null || echo 0)"
+	if [ "$((eth0_f & 1))" -ne 0 ] || [ "$((eth1_f & 1))" -ne 0 ]; then
+		sleep 1
+		ip link set eth0 down 2>/dev/null || true
+		ip link set eth1 down 2>/dev/null || true
+		eth0_f="$(cat /sys/class/net/eth0/flags 2>/dev/null || echo 0)"
+		eth1_f="$(cat /sys/class/net/eth1/flags 2>/dev/null || echo 0)"
+	fi
+	log "eth link state before kexec: eth0=$(cat /sys/class/net/eth0/operstate 2>/dev/null || echo '?')($eth0_f) eth1=$(cat /sys/class/net/eth1/operstate 2>/dev/null || echo '?')($eth1_f)"
 }
 
 cmd_boot_once() {
@@ -789,7 +818,7 @@ cmd_dump_log() {
 
 	echo ""
 	echo "================================================================"
-	echo "3. LINUX 6.18 RAMOOPS / PANIC / CONSOLE LOG (0x7e000000)"
+	echo "3. LINUX 6.18 RAMOOPS / PANIC / CONSOLE LOG (0x41000000)"
 	echo "================================================================"
 	if [ -x "$dumper" ]; then
 		"$dumper" || true

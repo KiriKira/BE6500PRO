@@ -30,11 +30,16 @@ net_and_ssh_ready() {
 		pidof dropbear >/dev/null 2>&1
 }
 
+# Portable mountpoint check (OpenWrt BusyBox disables the mountpoint applet).
+is_mounted() {
+	awk -v mp="$1" '$2 == mp { found=1 } END { exit !found }' /proc/mounts 2>/dev/null
+}
+
 # Verify the isolated persistent /etc overlay actually succeeded (not merely
 # that /mnt/other_vol is mounted -- low-space or overlay-mount failures leave
 # /mnt/other_vol mounted while silently falling back to ephemeral RAM /etc).
 etc_overlay_ready() {
-	mountpoint -q /mnt/other_vol 2>/dev/null || return 1
+	is_mounted /mnt/other_vol || return 1
 	awk '$2 == "/etc" && $3 == "overlay" && $4 ~ /upperdir=\/mnt\/other_vol\/openwrt\/upper\/etc(,|$)/ { found=1 } END { exit !found }' /proc/mounts 2>/dev/null
 }
 
@@ -42,7 +47,7 @@ write_diag_snapshot() {
 	local phase="$1"
 	local avail_kb
 
-	mountpoint -q /mnt/other_vol 2>/dev/null || return 0
+	is_mounted /mnt/other_vol || return 0
 	avail_kb="$(df -k /mnt/other_vol | awk 'NR==2 {print $4}')"
 	if [ -n "$avail_kb" ] && [ "$avail_kb" -lt 4096 ]; then
 		return 0
