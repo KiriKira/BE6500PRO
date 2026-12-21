@@ -18,10 +18,12 @@ uci set firewall.@defaults[0].flow_offloading='0'
 uci set firewall.@defaults[0].flow_offloading_hw='0'
 uci commit firewall
 
-# 3. Enable BPF JIT & cgroup2 compatibility sysctls
+# 3. Enable BPF JIT, cgroup2 forwarding, and TCP BBR + fq pacing sysctls
 cat > /etc/sysctl.d/99-rd08-ebpf.conf << 'EOF'
 net.core.bpf_jit_enable=1
 net.core.bpf_jit_harden=0
+net.core.default_qdisc=fq
+net.ipv4.tcp_congestion_control=bbr
 net.ipv4.ip_forward=1
 net.ipv6.conf.all.forwarding=1
 EOF

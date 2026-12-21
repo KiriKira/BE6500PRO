@@ -67,7 +67,11 @@ jobs:
             CONFIG_KERNEL_CGROUP_BPF=y \
             CONFIG_PACKAGE_firewall4=y \
             CONFIG_PACKAGE_bpftool-minimal=y \
-            CONFIG_PACKAGE_kmod-tun=y; do
+            CONFIG_PACKAGE_kmod-tun=y \
+            CONFIG_PACKAGE_kmod-tcp-bbr=y \
+            CONFIG_PACKAGE_kmod-sched-cake=y \
+            CONFIG_PACKAGE_irqbalance=y \
+            CONFIG_PACKAGE_curl=y; do
             grep -qx "$sym" .config || {
               echo "ERROR: make defconfig dropped required symbol: $sym" >&2
               grep -E 'CONFIG_BPF|CONFIG_USE_LLVM|CONFIG_KERNEL_DEBUG_INFO|CONFIG_KERNEL_BPF|CONFIG_KERNEL_CGROUP_BPF|CONFIG_PACKAGE_bpftool|CONFIG_PACKAGE_kmod-tun|CONFIG_PACKAGE_firewall4' .config || true
