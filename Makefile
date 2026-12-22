@@ -48,6 +48,8 @@ test: all $(TEST_BIN_DIR)/test_fdt_patch $(TEST_BIN_DIR)/host-ramoops-dump $(TES
 	python3 $(REPO_ROOT)/tests/test_reserved_check.py $(TEST_BIN_DIR)/host-rd08-kexec-load
 	@echo "==> 5c. Running ath12k board-2.bin / RD08 Wi-Fi board-data tests..."
 	python3 $(REPO_ROOT)/tests/test_wifi_board_data.py
+	@echo "==> 5c2. Running security-fix carry / version-gate tests..."
+	python3 $(REPO_ROOT)/tests/test_security_fixes.py
 	@echo "==> 5d. Running rd08_kexec.ko staging-state harness (qemu-aarch64)..."
 	python3 $(REPO_ROOT)/tests/test_kmod_state.py $(CROSS_COMPILE)gcc
 	@echo "==> 6. Running kexec-safe-boot.sh rollback & escape state-machine tests..."

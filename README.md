@@ -40,6 +40,7 @@ rd08-kexec-openwrt/
 │   ├── dts/ipq5322-xiaomi-be6500-pro.dts # 1GB RAM + ramoops@7e000000 + GPIO39/37 LED + QCA8386 + ath12k
 │   ├── config/rd08-ebpf.config         # Linux 6.18 BTF/eBPF/CO-RE + firewall4(nftables) + bpftool/tc-bpf (代理程序由 mi-singbox 等独立投放)
 │   ├── files/                          # 隔离挂载 /mnt/other_vol/openwrt/、健康检查清锁、回退命令
+│   ├── security/                       # 上游树尚未包含的安全修复 + 版本检查（缺修复则构建失败）
 │   └── scripts/
 │       ├── apply-rd08-port.sh          # 将 RD08 移植打入 VIKINGYFY/immortalwrt (owrt 分支)
 │       └── build-local.sh              # 完整主机本地构建 OpenWrt 6.18 bundle
