@@ -44,6 +44,10 @@ grep -q '^CONFIG_KERNEL_DEBUG_INFO_BTF=y' .config || {
 
 make -j"$(nproc)" V=s
 
+# The image must really contain the fixed versions, not only the source tree.
+python3 "$PORT_DIR/security/security-fixes.py" check-image \
+	build_dir/target-aarch64_cortex-a53_musl/root-qualcommbe/lib/apk/db/installed
+
 mkdir -p "$OUT_DIR"
 KDIR_GLOB=(build_dir/target-aarch64_cortex-a53_musl/linux-qualcommbe_ipq53xx)
 KDIR="${KDIR_GLOB[0]}"

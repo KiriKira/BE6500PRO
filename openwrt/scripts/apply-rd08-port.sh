@@ -188,6 +188,9 @@ open(path, "w", encoding="utf-8").write(txt)
 PY
 fi
 
+echo "==> Carrying security fixes the tree does not have yet..."
+python3 "$PORT_DIR/security/security-fixes.py" apply "$WRT_DIR"
+
 echo "==> Installing isolated overlay & rollback rootfs files..."
 mkdir -p "$WRT_DIR/files"
 cp -af "$PORT_DIR/files/." "$WRT_DIR/files/"

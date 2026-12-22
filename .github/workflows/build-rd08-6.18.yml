@@ -100,6 +100,11 @@ jobs:
           make download -j"$(nproc)"
           make -j"$(nproc)" || make -j1 V=s
 
+      - name: Verify security fix versions in the built rootfs
+        run: |
+          python3 openwrt/security/security-fixes.py check-image \
+            /mnt/wrt/build_dir/target-aarch64_cortex-a53_musl/root-qualcommbe/lib/apk/db/installed
+
       - name: Package kexec boot bundle
         run: |
           mkdir -p bundle/openwrt-boot

@@ -19,6 +19,8 @@ import subprocess
 import sys
 import tempfile
 
+from test_security_fixes import make_tree as make_security_tree
+
 REPO = pathlib.Path(__file__).resolve().parent.parent
 TOOL = REPO / "openwrt" / "scripts" / "ath12k-board2.py"
 APPLY = REPO / "openwrt" / "scripts" / "apply-rd08-port.sh"
@@ -90,6 +92,7 @@ def check_tool(bd2):
 
 
 def make_fake_tree(root, bd2):
+    make_security_tree(root)  # apply-rd08-port.sh also carries security fixes
     (root / "target/linux/qualcommbe/image").mkdir(parents=True)
     (root / "target/linux/qualcommbe/image/ipq53xx.mk").write_text("# fake\n")
     (root / "target/linux/qualcommbe/dts").mkdir(parents=True)

@@ -1,0 +1,68 @@
+Subject: [PATCH] AP: Prune associations only after authorization again
+
+The tree carries 050-Fix-OpenWrt-13156.patch, which undoes hostap commit
+e978072baaca ("Do prune_association only after the STA is authorized") to
+work around an mt7915 roaming problem. With it, anyone can disconnect a
+connected station, also one that uses management frame protection, by
+sending spoofed Authentication and Association Request frames with its
+address to a BSS on another radio of the device.
+
+OpenWrt dropped that patch in 514ed9c ("hostapd: prune associations only
+after authorization again"). Restore the hostap behaviour on top of the
+tree's patches instead, so that none of them has to be rebased.
+
+Link: https://github.com/openwrt/openwrt/pull/27656
+---
+--- a/src/ap/hostapd.c
++++ b/src/ap/hostapd.c
+@@ -5798,8 +5798,6 @@ int hostapd_remove_iface(struct hapd_interfaces *interfaces, char *buf)
+ void hostapd_new_assoc_sta(struct hostapd_data *hapd, struct sta_info *sta,
+ 			   int reassoc)
+ {
+-	int mld_assoc_link_id = -1;
+-
+ 	if (hapd->tkip_countermeasures) {
+ 		hostapd_drv_sta_deauth(hapd, sta->addr,
+ 				       WLAN_REASON_MICHAEL_MIC_FAILURE);
+@@ -5807,16 +5805,10 @@ void hostapd_new_assoc_sta(struct hostapd_data *hapd, struct sta_info *sta,
+ 	}
+ 
+ #ifdef CONFIG_IEEE80211BE
+-	if (ap_sta_is_mld(hapd, sta)) {
+-		if (sta->mld_assoc_link_id == hapd->mld_link_id) {
+-			mld_assoc_link_id = sta->mld_assoc_link_id;
+-		} else {
+-			return;
+-		}
+-	}
++	if (ap_sta_is_mld(hapd, sta) &&
++	    sta->mld_assoc_link_id != hapd->mld_link_id)
++		return;
+ #endif /* CONFIG_IEEE80211BE */
+-        if (mld_assoc_link_id != -2)
+-		hostapd_prune_associations(hapd, sta->addr, mld_assoc_link_id);
+ 
+ 	ap_sta_clear_disconnect_timeouts(hapd, sta);
+ 	ap_sta_clear_assoc_timeout(hapd, sta);
+--- a/src/ap/sta_info.c
++++ b/src/ap/sta_info.c
+@@ -2112,6 +2112,19 @@ bool ap_sta_set_authorized_flag(struct hostapd_data *hapd, struct sta_info *sta,
+ 		return false;
+ 
+ 	if (authorized) {
++		int mld_assoc_link_id = -1;
++
++#ifdef CONFIG_IEEE80211BE
++		if (ap_sta_is_mld(hapd, sta)) {
++			if (sta->mld_assoc_link_id == hapd->mld_link_id)
++				mld_assoc_link_id = sta->mld_assoc_link_id;
++			else
++				mld_assoc_link_id = -2;
++		}
++#endif /* CONFIG_IEEE80211BE */
++		if (mld_assoc_link_id != -2)
++			hostapd_prune_associations(hapd, sta->addr,
++						   mld_assoc_link_id);
+ 		sta->flags |= WLAN_STA_AUTHORIZED;
+ 		ap_sta_clear_assoc_req(sta);
+ 	} else
