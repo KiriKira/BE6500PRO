@@ -43,33 +43,36 @@ HOSTAPD = "package/network/services/hostapd"
 
 # The dnsmasq backports are for exactly this release; a newer one contains them.
 DNSMASQ_VERSION = "2.93"
-USTREAM_FIXED_DATE = "2026-12-16"
+USTREAM_FIXED = "2026-12-16~56be6cb"
 # Marker line of the ustream-ssl fix, to recognise it under another file name.
 USTREAM_SUBJECT = "do not send pending data to a peer rejected"
 # The tree's revert of hostap e978072baaca, which our hostapd patch undoes.
 HOSTAPD_REVERT_SUBJECT = 'Revert "Do prune_association only after the STA is'
 
 # Fixed by the tree itself; listed so that a stale or rolled-back tree is caught.
+# "date~commit": several commits can share a date, so on that very date the commit
+# must match too (uhttpd had three others on the day of the /ubus RCE fix).
 TREE_MINIMUMS = {
-    "package/network/services/uhttpd": ("PKG_SOURCE_DATE", "2026-11-05"),
-    "package/network/services/odhcpd": ("PKG_SOURCE_DATE", "2026-12-06"),
+    "package/network/services/uhttpd": ("PKG_SOURCE_DATE", "2026-11-05~93b05e0b"),
+    "package/network/services/odhcpd": ("PKG_SOURCE_DATE", "2026-12-06~2ff11d6"),
     "package/network/services/dropbear": ("PKG_VERSION", "2026.95"),
-    "package/system/rpcd": ("PKG_SOURCE_DATE", "2026-10-28"),
+    "package/system/rpcd": ("PKG_SOURCE_DATE", "2026-10-28~469d7852"),
     "package/libs/libubox": ("PKG_SOURCE_DATE", "2026-11-27"),
     "package/libs/openssl": ("PKG_VERSION", "3.5.10"),
 }
 
-# Installed package -> minimum version. Prefix match ("*") covers ABI-suffixed names.
+# Installed package -> minimum version, "~commit" as above. Prefix match ("*") covers ABI-suffixed names.
 IMAGE_MINIMUMS = {
-    "uhttpd": "2026.11.05",
-    "uhttpd-mod-ubus": "2026.11.05",
-    "procd": "2026.12.14",
-    "libiwinfo2*": "2026.12.16",
+    "uhttpd": "2026.11.05~93b05e0b",
+    "uhttpd-mod-ubus": "2026.11.05~93b05e0b",
+    "procd": "2026.12.14~e9c33ebe",
+    "libiwinfo2*": "2026.12.16~fddb8642",
+    "libubox2*": "2026.11.27",
     "ca-bundle": "20261130",
-    "odhcpd-ipv6only": "2026.12.06",
+    "odhcpd-ipv6only": "2026.12.06~2ff11d6",
     "dropbear": "2026.95",
-    "rpcd": "2026.10.28",
-    "cgi-io": "2026.07.21",
+    "rpcd": "2026.10.28~469d7852",
+    "cgi-io": "2026.07.21~31cb3c89",
     "libopenssl3": "3.5.10",
     "dnsmasq-full": "2.93",
 }
@@ -79,9 +82,25 @@ class FixError(Exception):
     pass
 
 
-def vkey(version):
-    """Numeric sort key; ignores a "~hash" and a "-rN" suffix."""
-    return tuple(int(n) for n in re.findall(r"\d+", re.sub(r"(~.*|-r\d+)$", "", version)))
+def parse(version):
+    """"1.2.3", "2026-12-14~<commit>" or either with "-rN" -> (numeric key, commit).
+
+    Anything else (rc/test releases, unexpanded make variables) is an error: guessing
+    its order could pass an unfixed version.
+    """
+    m = re.fullmatch(r"(\d+(?:[.-]\d+)*?)(?:~([0-9a-f]{7,40}))?(?:-r\d+)?", version)
+    if not m:
+        raise FixError("cannot compare version %r; check by hand and update security-fixes.py" % version)
+    return tuple(int(n) for n in re.split(r"[.-]", m.group(1))), m.group(2) or ""
+
+
+def at_least(have, minimum):
+    (have_key, have_commit), (min_key, min_commit) = parse(have), parse(minimum)
+    n = min(len(have_commit), len(min_commit)) or None  # either may be abbreviated
+    if have_key == min_key and min_commit and have_commit[:n] != min_commit[:n]:
+        raise FixError("%s is from the same day as the fix %s but another commit; "
+                       "check by hand and update security-fixes.py" % (have, minimum))
+    return have_key >= min_key
 
 
 def makefile(tree, pkg):
@@ -98,18 +117,26 @@ def get_var(path, var):
     return m.group(1)
 
 
-def bump_var(fields):
-    return "PKG_SOURCE_DATE" if "PKG_SOURCE_DATE" in fields else "PKG_VERSION"
+def tree_version(path, var):
+    """The value of var, with the commit appended if var is the date of one."""
+    have = get_var(path, var)
+    return have + "~" + get_var(path, "PKG_SOURCE_VERSION") if var == "PKG_SOURCE_DATE" else have
+
+
+def bump_target(fields):
+    if "PKG_SOURCE_DATE" in fields:
+        return "PKG_SOURCE_DATE", fields["PKG_SOURCE_DATE"] + "~" + fields["PKG_SOURCE_VERSION"]
+    return "PKG_VERSION", fields["PKG_VERSION"]
 
 
 def patch_files(tree, pkg):
     return sorted((tree / pkg / "patches").glob("*.patch"))
 
 
-def has_subject(tree, pkg, subject):
+def has_subject(tree, pkg, subject, ignore=()):
     # Subjects wrap; compare with folded whitespace.
     for p in patch_files(tree, pkg):
-        if subject in " ".join(p.read_text(encoding="utf-8", errors="replace").split()):
+        if p.name not in ignore and subject in " ".join(p.read_text(encoding="utf-8", errors="replace").split()):
             return True
     return False
 
@@ -127,13 +154,16 @@ def same_patch(a, b):
 
 def dnsmasq_needed(tree):
     have = get_var(makefile(tree, DNSMASQ), "PKG_UPSTREAM_VERSION")
-    if vkey(have) < vkey(DNSMASQ_VERSION):
+    if not at_least(have, DNSMASQ_VERSION):
         raise FixError("dnsmasq %s is older than %s; the backports do not apply" % (have, DNSMASQ_VERSION))
-    return vkey(have) == vkey(DNSMASQ_VERSION)
+    return parse(have) == parse(DNSMASQ_VERSION)
 
 
 def ustream_needed(tree):
-    return vkey(get_var(makefile(tree, USTREAM), "PKG_SOURCE_DATE")) < vkey(USTREAM_FIXED_DATE)
+    """Neither the source nor a patch of the tree's own has the fix."""
+    if at_least(tree_version(makefile(tree, USTREAM), "PKG_SOURCE_DATE"), USTREAM_FIXED):
+        return False
+    return not has_subject(tree, USTREAM, USTREAM_SUBJECT, [p.name for p in our_patches("ustream-ssl")])
 
 
 def hostapd_needed(tree):
@@ -148,11 +178,20 @@ def add_patch(tree, pkg, src):
     print("    [%s] added %s" % (pkg.rsplit("/", 1)[-1], src.name))
 
 
+def drop_patch(tree, pkg, src):
+    """Remove our copy from a reused tree; a file the tree owns stays."""
+    dst = tree / pkg / "patches" / src.name
+    # An "-rd08-" name is never the tree's: drop an older revision of ours as well.
+    if same_patch(dst, src) or ("-rd08-" in src.name and dst.is_file()):
+        dst.unlink()
+        print("    [%s] removed obsolete %s" % (pkg.rsplit("/", 1)[-1], src.name))
+
+
 def apply(tree):
     for pkg, fields in BUMPS.items():
-        path, var = makefile(tree, pkg), bump_var(fields)
+        path, (var, target) = makefile(tree, pkg), bump_target(fields)
         name, have = pkg.rsplit("/", 1)[-1], get_var(path, var)
-        if vkey(have) >= vkey(fields[var]):
+        if at_least(tree_version(path, var), target):
             print("    [%s] %s already has the fix" % (name, have))
             continue
         text = path.read_text(encoding="utf-8")
@@ -163,44 +202,41 @@ def apply(tree):
         path.write_text(text, encoding="utf-8")
         print("    [%s] %s -> %s" % (name, have, fields[var]))
 
-    if dnsmasq_needed(tree):
-        for src in our_patches("dnsmasq"):
-            # OpenWrt uses these file names too; keep the tree's own copy.
-            if not (tree / DNSMASQ / "patches" / src.name).exists():
-                add_patch(tree, DNSMASQ, src)
+    # Each patch is only valid while its condition holds: in a reused tree, drop it again
+    # once upstream has caught up, or the package no longer builds.
+    needed = dnsmasq_needed(tree)
+    for src in our_patches("dnsmasq"):
+        if not needed:
+            drop_patch(tree, DNSMASQ, src)
+        # OpenWrt uses these file names too; keep the tree's own copy.
+        elif not (tree / DNSMASQ / "patches" / src.name).exists():
+            add_patch(tree, DNSMASQ, src)
 
-    if ustream_needed(tree) and not has_subject(tree, USTREAM, USTREAM_SUBJECT):
-        for src in our_patches("ustream-ssl"):
-            add_patch(tree, USTREAM, src)
-
-    # Only valid on top of the tree's revert: drop it again once that is gone.
-    for src in our_patches("hostapd"):
-        dst = tree / HOSTAPD / "patches" / src.name
-        if not hostapd_needed(tree):
-            if dst.exists():
-                dst.unlink()
-                print("    [hostapd] removed obsolete %s" % src.name)
-        elif not same_patch(dst, src):
-            add_patch(tree, HOSTAPD, src)
+    for pkg, name, needed in ((USTREAM, "ustream-ssl", ustream_needed(tree)),
+                              (HOSTAPD, "hostapd", hostapd_needed(tree))):
+        for src in our_patches(name):
+            if not needed:
+                drop_patch(tree, pkg, src)
+            elif not same_patch(tree / pkg / "patches" / src.name, src):
+                add_patch(tree, pkg, src)
 
 
 def check(tree):
     bad = []
     for pkg, (var, minimum) in list(TREE_MINIMUMS.items()) + [
-            (p, (bump_var(f), f[bump_var(f)])) for p, f in BUMPS.items()]:
-        have = get_var(makefile(tree, pkg), var)
-        if vkey(have) < vkey(minimum):
+            (p, bump_target(f)) for p, f in BUMPS.items()]:
+        have = tree_version(makefile(tree, pkg), var)
+        if not at_least(have, minimum):
             bad.append("%s: %s=%s, need >= %s" % (pkg, var, have, minimum))
     if dnsmasq_needed(tree):
         for src in our_patches("dnsmasq"):
             if not (tree / DNSMASQ / "patches" / src.name).is_file():
                 bad.append("%s: missing patch %s" % (DNSMASQ, src.name))
-    if ustream_needed(tree) and not has_subject(tree, USTREAM, USTREAM_SUBJECT):
-        bad.append("%s: missing the rejected-peer fix" % USTREAM)
-    if hostapd_needed(tree):
-        for src in our_patches("hostapd"):
-            if not same_patch(tree / HOSTAPD / "patches" / src.name, src):
-                bad.append("%s: missing patch %s" % (HOSTAPD, src.name))
+    for pkg, name, needed in ((USTREAM, "ustream-ssl", ustream_needed(tree)),
+                              (HOSTAPD, "hostapd", hostapd_needed(tree))):
+        for src in our_patches(name) if needed else ():
+            if not same_patch(tree / pkg / "patches" / src.name, src):
+                bad.append("%s: missing patch %s" % (pkg, src.name))
     return bad
 
 
@@ -218,10 +254,13 @@ def check_image(db):
         if not hits:
             bad.append("%s: not installed (renamed? update IMAGE_MINIMUMS)" % want)
         for n, v in hits.items():
-            if vkey(v) < vkey(minimum):
-                bad.append("%s %s, need >= %s" % (n, v, minimum))
-            else:
-                print("    %s %s (>= %s)" % (n, v, minimum))
+            try:
+                if at_least(v, minimum):
+                    print("    %s %s (>= %s)" % (n, v, minimum))
+                else:
+                    bad.append("%s %s, need >= %s" % (n, v, minimum))
+            except FixError as e:
+                bad.append("%s: %s" % (n, e))
     return bad
 
 
